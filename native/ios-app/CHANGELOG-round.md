@@ -2,6 +2,13 @@
 
 What changed in each round, and what still needs the phone. Newest first.
 
+## Duo repair (local build 0.4.2 / 1515.2, 2026-11-15)
+
+- Screenshot mismatch errors include display and image dimensions to distinguish stale display geometry from rotation or cropping failures. No screen content is included in this diagnostic.
+- Returning to Poki after the idle timeout keeps automation open until the return finishes; another idle tick cannot close it early.
+- Rebuilt with Xcode 27.1 / iOS 27.1 SDK. Physical Duo checks passed for Calculator screenshots and input, WhatsApp screenshots and controls, idle return, and subsequent sessions. A busy WhatsApp read can still require an internal retry.
+- Regression test fails on the original idle-return code and passes with the fix. Upstream: https://github.com/JosssphZhou/poki/pull/396
+
 ## Developer Mode only when the phone says so (2026-11-09, on standalone)
 
 Changed:

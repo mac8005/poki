@@ -1487,7 +1487,12 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
             if (CGRectIsNull(viewport) && !geometry.routesDisplay) return picture;
             NSData *cropped = PKCropped(picture, CGRectIsNull(viewport) ? geometry.bounds : viewport, geometry);
             if (!cropped) {
-                if (code) *code = @"screenshot_does_not_match_active_display";
+                UIImage *image = [UIImage imageWithData:picture];
+                if (code) *code = [NSString stringWithFormat:@"screenshot_does_not_match_active_display: display=%@ native=%@ viewport=%@ image=%@ orientation=%ld transform=%@ capture=%@ screenID=%lld screenBounds=%@",
+                    NSStringFromCGRect(geometry.bounds), NSStringFromCGSize(geometry.nativeSize), NSStringFromCGRect(viewport),
+                    NSStringFromCGSize(image.size), (long)image.imageOrientation, NSStringFromCGAffineTransform(geometry.toFixed), kind,
+                    [screen respondsToSelector:@selector(displayID)] ? [screen displayID] : -1,
+                    [screen respondsToSelector:@selector(bounds)] ? NSStringFromCGRect([screen bounds]) : @"unavailable"];
             } else if (geometry.routesDisplay && [screen respondsToSelector:@selector(displayID)]) {
                 @synchronized (self) {
                     _capturedGeometry = geometry;
