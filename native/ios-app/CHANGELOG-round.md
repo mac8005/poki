@@ -2,6 +2,12 @@
 
 What changed in each round, and what still needs the phone. Newest first.
 
+## Screenshot sharing and background setup (local build 1515.3 prepared, 2026-11-15)
+
+- Screenshot sharing uses apps sequentially. The chat can copy a fresh screenshot to this iPhone’s clipboard for pasting into the destination app; failed, missing, invalid and stale captures leave the clipboard unchanged.
+- Failed tasks mark their plan card as failed. Live Activities are optional for background setup.
+- Six selected simulator tests pass. Physical installation, Telegram attachment and delivery checks are pending because the Duo is unavailable over USB.
+
 ## Duo repair (local build 0.4.2 / 1515.2, 2026-11-15)
 
 - Screenshot mismatch errors include display and image dimensions to distinguish stale display geometry from rotation or cropping failures. No screen content is included in this diagnostic.
