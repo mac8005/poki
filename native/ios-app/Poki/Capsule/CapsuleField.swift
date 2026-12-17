@@ -13,11 +13,18 @@ struct CapsuleField: UIViewRepresentable {
     /// Whether the message is scrolled away from its first line, for a swipe down on the field: that
     /// swipe scrolls the message back, it does not put the keyboard away.
     var scroll: CapsuleScroll? = nil
+    /// Tracks caret offset and horizontal mention anchor without recreating the text view.
+    var editorBridge: CapsuleEditorBridge? = nil
     /// An upright swipe on the field itself, true for up. The text view's own drag wins over a SwiftUI
     /// gesture around it while it has the keyboard, so the field reads the swipe itself as well.
     var onSwipe: ((Bool) -> Void)? = nil
     /// Return: the keyboard's Send key, as on the current field.
+    var onMentionReady: ((Bool) -> Void)? = nil
+    var onMentionCaretX: ((CGFloat?) -> Void)? = nil
     var onSubmit: () -> Void
+    /// What is being written at the caret that may name an app or a connector, for the list that
+    /// follows the caret; and the way to put a picked name in.
+    var mentions: MentionBridge? = nil
 
     func makeUIView(context: Context) -> CapsuleTextView {
         let view = CapsuleTextView()
@@ -31,11 +38,20 @@ struct CapsuleField: UIViewRepresentable {
         view.enablesReturnKeyAutomatically = true
         view.isScrollEnabled = true
         view.showsVerticalScrollIndicator = false
+        // No inline prediction: its grey ghost words sat under the keyboard's marked text (Pinyin
+        // "Tai" over "Tailscale", the owner, Nov 20 2026), and the mention list is the field's own
+        // completion. The keyboard's QuickType bar still predicts.
+        if #available(iOS 17.0, *) { view.inlinePredictionType = .no }
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.accessibilityIdentifier = "capsule.field"
         view.accessibilityLabel = AppLocalization.text(LocalizedStringResource("Message Poki"))
         view.updateFont(for: UIContentSizeCategory(typeSize))
-        view.setPlain(text)
+        context.coordinator.updateText(text, in: view)
+        view.onCompositionEnd = { [weak coordinator = context.coordinator, weak view] in
+            guard let coordinator, let view else { return }
+            coordinator.finishInput(in: view)
+        }
+        mentions?.view = view
         let swipe = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.swiped(_:)))
         swipe.delegate = context.coordinator
         swipe.cancelsTouchesInView = false
@@ -45,11 +61,10 @@ struct CapsuleField: UIViewRepresentable {
 
     func updateUIView(_ view: CapsuleTextView, context: Context) {
         context.coordinator.parent = self
+        mentions?.view = view
         view.updateFont(for: UIContentSizeCategory(typeSize))
         view.accessibilityLabel = AppLocalization.text(LocalizedStringResource("Message Poki"))
-        // A write from outside (a recommendation, dictation, Send emptying the field): render it whole,
-        // caret at the end.
-        if view.plainText != text { view.setPlain(text) }
+        context.coordinator.updateText(text, in: view)
         if focused, !view.isFirstResponder {
             DispatchQueue.main.async { view.becomeFirstResponder() }
         } else if !focused, view.isFirstResponder {
@@ -69,15 +84,47 @@ struct CapsuleField: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var parent: CapsuleField
+        private var boundText: String?
+        private var hasPendingText = false
         /// The message was scrolled away from its first line when the swipe began.
         private var startedScrolled = false
 
         init(parent: CapsuleField) { self.parent = parent }
 
+        func updateText(_ text: String, in view: CapsuleTextView) {
+            if boundText != text {
+                boundText = text
+                hasPendingText = true
+            }
+            applyPendingText(in: view)
+        }
+
+        private func applyPendingText(in view: CapsuleTextView) {
+            guard hasPendingText, view.markedTextRange == nil, let boundText else { return }
+            hasPendingText = false
+            view.setPlain(boundText, cursorUTF16: parent.editorBridge?.consumePendingCursor())
+        }
+
+        func finishInput(in view: CapsuleTextView) {
+            guard view.markedTextRange == nil else { return }
+            applyPendingText(in: view)
+            view.reconcile()
+        }
+
+        private func publishText(from view: CapsuleTextView) {
+            guard !hasPendingText else { return }
+            let plain = view.plainText
+            boundText = plain
+            if parent.text != plain { parent.text = plain }
+        }
+
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             if text == "\n" {
                 guard textView.markedTextRange == nil else { return true }
-                if let view = textView as? CapsuleTextView { parent.text = view.plainText }
+                if let view = textView as? CapsuleTextView {
+                    applyPendingText(in: view)
+                    publishText(from: view)
+                }
                 parent.onSubmit()
                 return false
             }
@@ -86,8 +133,52 @@ struct CapsuleField: UIViewRepresentable {
 
         func textViewDidChange(_ textView: UITextView) {
             guard let view = textView as? CapsuleTextView else { return }
-            view.reconcile()
-            if parent.text != view.plainText { parent.text = view.plainText }
+            if view.markedTextRange == nil, hasPendingText {
+                DispatchQueue.main.async { [weak self, weak view] in
+                    guard let view else { return }
+                    self?.finishInput(in: view)
+                }
+            } else {
+                view.reconcile()
+                publishText(from: view)
+            }
+            parent.mentions?.update(view.mentionQuery())
+            mentionReadiness(view)
+        }
+
+        /// Also when SwiftUI writes the text (inside its own update), so the report waits a turn.
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            mentionReadiness(textView)
+            guard let view = textView as? CapsuleTextView else { return }
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.parent.mentions?.update(view.mentionQuery())
+            }
+        }
+
+        private var lastMentionReady: Bool?
+        private var lastMentionCaretX: CGFloat?
+
+        private func mentionReadiness(_ view: UITextView) {
+            let selection = view.selectedRange
+            if let capsuleView = view as? CapsuleTextView {
+                parent.editorBridge?.plainCursorUTF16 = capsuleView.plainOffset(selection.location)
+            }
+            let ready = view.isFirstResponder && view.markedTextRange == nil &&
+                selection.length == 0 && selection.location == view.textStorage.length
+            let caretX: CGFloat? = if ready, let selected = view.selectedTextRange {
+                view.caretRect(for: selected.start).minX.rounded()
+            } else {
+                nil
+            }
+            if ready != lastMentionReady, parent.onMentionReady != nil {
+                lastMentionReady = ready
+                DispatchQueue.main.async { self.parent.onMentionReady?(ready) }
+            }
+            if caretX != lastMentionCaretX, parent.onMentionCaretX != nil {
+                lastMentionCaretX = caretX
+                DispatchQueue.main.async { self.parent.onMentionCaretX?(caretX) }
+            }
         }
 
         @objc func swiped(_ pan: UIPanGestureRecognizer) {
@@ -118,7 +209,39 @@ struct CapsuleField: UIViewRepresentable {
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) { if !parent.focused { parent.focused = true } }
-        func textViewDidEndEditing(_ textView: UITextView) { if parent.focused { parent.focused = false } }
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if parent.focused { parent.focused = false }
+            parent.mentions?.update(nil)
+        }
+    }
+}
+
+/// Between the field and the list that follows its caret: the field reports what it is writing, and
+/// the list's pick goes back into the field.
+@MainActor
+@Observable
+final class MentionBridge {
+    private(set) var query: MentionQuery?
+    /// The words the owner put the list away for; it stays away until other words are written.
+    private var dismissed: NSRange?
+    @ObservationIgnored weak var view: CapsuleTextView?
+
+    func update(_ next: MentionQuery?) {
+        if let dismissed, let next, next.range.location == dismissed.location { return }
+        dismissed = nil
+        if query != next { query = next }
+    }
+
+    func dismiss() {
+        dismissed = query?.range
+        query = nil
+    }
+
+    func pick(_ match: MentionMatch) {
+        guard let query, let view else { return }
+        if !match.isConnector { CapsuleText.confirm(match.insert); MentionRecents.used(match.capsule.id) }
+        self.query = nil
+        view.insertMention(match.insert, replacing: query.range)
     }
 }
 
@@ -127,10 +250,32 @@ final class CapsuleScroll {
     var scrolledDown = false
 }
 
+/// Coordinates cursor-aware app capsule insertions with `CapsuleTextView`.
+final class CapsuleEditorBridge {
+    var plainCursorUTF16: Int?
+    private var pendingCursorUTF16: Int?
+
+    func scheduleCursor(_ utf16Offset: Int) {
+        pendingCursorUTF16 = utf16Offset
+        plainCursorUTF16 = utf16Offset
+    }
+
+    func consumePendingCursor() -> Int? {
+        defer { pendingCursorUTF16 = nil }
+        return pendingCursorUTF16
+    }
+}
+
 final class CapsuleTextView: UITextView {
-    static var bodyFont: UIFont { .preferredFont(forTextStyle: .body) }
+    /// Allo Text at the body style, as the chat writes; the system font if it did not load.
+    static func textFont(compatibleWith traits: UITraitCollection? = nil) -> UIFont {
+        Typeface.uiFont(.body, compatibleWith: traits) ?? .preferredFont(forTextStyle: .body, compatibleWith: traits)
+    }
+    static var bodyFont: UIFont { textFont() }
     private var requestedCategory: UIContentSizeCategory?
     private var needsFontRefresh = false
+    private var needsIconRefresh = false
+    var onCompositionEnd: (() -> Void)?
 
     func updateFont(for category: UIContentSizeCategory) {
         requestedCategory = category
@@ -142,11 +287,12 @@ final class CapsuleTextView: UITextView {
         let traits = traitCollection.modifyingTraits {
             $0.preferredContentSizeCategory = requestedCategory ?? traitCollection.preferredContentSizeCategory
         }
-        let next = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits)
+        let next = Self.textFont(compatibleWith: traits)
         guard needsFontRefresh || font != next else { return }
         needsFontRefresh = false
+        let selection = plainSelection
         font = next
-        redraw()
+        redraw(selection: selection)
         invalidateIntrinsicContentSize()
     }
 
@@ -157,10 +303,28 @@ final class CapsuleTextView: UITextView {
             view.needsFontRefresh = true
             view.refreshFont()
         }
+        // An icon arrived or the installed apps changed: the capsules are pictures, so they are made again.
+        iconsChanged = NotificationCenter.default.addObserver(forName: AppIconStore.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.redraw() }
+        }
+    }
+
+    nonisolated(unsafe) private var iconsChanged: (any NSObjectProtocol)?
+
+    deinit {
+        if let iconsChanged { NotificationCenter.default.removeObserver(iconsChanged) }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("Not implemented") }
+
+    override func unmarkText() {
+        let wasComposing = markedTextRange != nil
+        super.unmarkText()
+        if wasComposing {
+            DispatchQueue.main.async { [weak self] in self?.onCompositionEnd?() }
+        }
+    }
 
     override var keyCommands: [UIKeyCommand]? {
         let newline = UIKeyCommand(input: "\r", modifierFlags: .shift, action: #selector(insertLineBreak))
@@ -181,11 +345,21 @@ final class CapsuleTextView: UITextView {
     /// The field's text with each capsule read back as the words it stands for.
     var plainText: String { Self.plain(textStorage, in: NSRange(location: 0, length: textStorage.length)) }
 
-    /// Replaces everything with `plain`, caret at the end.
-    func setPlain(_ plain: String) {
-        textStorage.setAttributedString(render(CapsuleText.segments(plain)))
-        selectedRange = NSRange(location: textStorage.length, length: 0)
-        typingAttributes = baseAttributes
+    func setPlain(_ plain: String, cursorUTF16: Int? = nil) {
+        guard markedTextRange == nil else { return }
+        let current = plainText
+        guard current != plain || cursorUTF16 != nil else { return }
+        let selection: NSRange
+        if let cursorUTF16 {
+            selection = NSRange(location: max(0, min(cursorUTF16, plain.utf16.count)), length: 0)
+        } else {
+            selection = Self.rebase(plainSelection, from: current, to: plain)
+        }
+        if current != plain {
+            render(CapsuleText.segments(plain), selecting: selection)
+        } else {
+            selectPlain(selection)
+        }
     }
 
     /// After every edit: names that are now whole become capsules, and capsules whose words are no
@@ -194,29 +368,67 @@ final class CapsuleTextView: UITextView {
     func reconcile() {
         guard markedTextRange == nil else { return }
         if needsFontRefresh { refreshFont() }
+        if needsIconRefresh {
+            redraw()
+            return
+        }
         let wanted = CapsuleText.segments(plainText)
         guard wanted != segments() else { return }
-        replaceKeepingSelection(with: wanted)
+        render(wanted, selecting: plainSelection)
     }
 
-    private func redraw() {
-        guard markedTextRange == nil else { return }
-        replaceKeepingSelection(with: CapsuleText.segments(plainText))
+    private func redraw(selection: NSRange? = nil) {
+        guard markedTextRange == nil else { needsIconRefresh = true; return }
+        needsIconRefresh = false
+        render(CapsuleText.segments(plainText), selecting: selection ?? plainSelection)
     }
 
-    private func replaceKeepingSelection(with wanted: [CapsuleText.Segment]) {
+    private var plainSelection: NSRange {
         let selection = selectedRange
+        guard selection.location != NSNotFound else { return NSRange(location: plainText.utf16.count, length: 0) }
         let start = plainOffset(selection.location)
-        let end = plainOffset(selection.location + selection.length)
-        textStorage.beginEditing()
-        textStorage.setAttributedString(render(wanted))
-        textStorage.endEditing()
-        let from = storageOffset(start), to = storageOffset(end)
+        let end = plainOffset(NSMaxRange(selection))
+        return NSRange(location: start, length: end - start)
+    }
+
+    private func selectPlain(_ selection: NSRange) {
+        let from = storageOffset(selection.location), to = storageOffset(NSMaxRange(selection))
         selectedRange = NSRange(location: from, length: max(0, to - from))
         typingAttributes = baseAttributes
     }
 
+    private static func rebase(_ selection: NSRange, from old: String, to new: String) -> NSRange {
+        let prefix = zip(old, new).lazy.prefix { $0.0.utf16.elementsEqual($0.1.utf16) }.count
+        let suffix = zip(old.dropFirst(prefix).reversed(), new.dropFirst(prefix).reversed())
+            .lazy.prefix { $0.0.utf16.elementsEqual($0.1.utf16) }.count
+        let start = old.prefix(prefix).utf16.count
+        let oldEnd = old.dropLast(suffix).utf16.count
+        let newEnd = new.dropLast(suffix).utf16.count
+        func offset(_ position: Int, movesAfterInsertion: Bool) -> Int {
+            if position < start || (position == start && !movesAfterInsertion) { return position }
+            if position >= oldEnd { return position + newEnd - oldEnd }
+            return start
+        }
+        let lower = offset(selection.location, movesAfterInsertion: true)
+        let upper = offset(NSMaxRange(selection), movesAfterInsertion: selection.length == 0)
+        return NSRange(location: lower, length: max(0, upper - lower))
+    }
+
     // MARK: Plain text in and out
+
+    private func render(_ segments: [CapsuleText.Segment], selecting selection: NSRange) {
+        let attributed = render(segments)
+        textStorage.beginEditing()
+        if attributed.string.utf16.elementsEqual(textStorage.string.utf16) {
+            attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) { attributes, range, _ in
+                textStorage.setAttributes(attributes, range: range)
+            }
+        } else {
+            textStorage.setAttributedString(attributed)
+        }
+        textStorage.endEditing()
+        selectPlain(selection)
+    }
 
     private func render(_ segments: [CapsuleText.Segment]) -> NSAttributedString {
         let out = NSMutableAttributedString()
@@ -264,7 +476,7 @@ final class CapsuleTextView: UITextView {
     }
 
     /// Where a position in the field falls in the plain text.
-    private func plainOffset(_ location: Int) -> Int {
+    func plainOffset(_ location: Int) -> Int {
         Self.plain(textStorage, in: NSRange(location: 0, length: min(location, textStorage.length))).utf16.count
     }
 
@@ -286,6 +498,42 @@ final class CapsuleTextView: UITextView {
             seen += length
         }
         return result
+    }
+
+    // MARK: Mentions
+
+    /// The words at the caret, with the keyboard's pending text, and where the caret is on screen.
+    func mentionQuery() -> MentionQuery? {
+        guard isFirstResponder, selectedRange.length == 0, let caretPosition = selectedTextRange?.end else { return nil }
+        // Right after a capsule its words are already a name: no list (淘宝 just picked offered
+        // Ele.me, whose other name begins with it).
+        if selectedRange.location > 0, markedTextRange == nil,
+           textStorage.attribute(.attachment, at: selectedRange.location - 1, effectiveRange: nil) is PillTextAttachment { return nil }
+        let caretPlain = plainOffset(selectedRange.location)
+        let before = String((plainText as NSString).substring(to: min(caretPlain, (plainText as NSString).length)))
+        let pendingStart = markedTextRange.map { plainOffset(offset(from: beginningOfDocument, to: $0.start)) }
+        guard let found = MentionSearch.query(before: before, pendingStart: pendingStart) else { return nil }
+        let caret = caretRect(for: caretPosition).offsetBy(dx: -contentOffset.x, dy: -contentOffset.y)
+        return MentionQuery(text: found.text, range: NSRange(location: found.start, length: caretPlain - found.start),
+                            caret: caret, pending: pendingStart != nil, explicit: found.explicit)
+    }
+
+    /// Puts a picked name where its words were: the keyboard's composition is ended first (its pending
+    /// letters are replaced, never left behind), then the words give way to the name, which becomes its
+    /// capsule, and a space follows a name of a spaced script.
+    func insertMention(_ name: String, replacing range: NSRange) {
+        if markedTextRange != nil {
+            inputDelegate?.textWillChange(self)
+            unmarkText()
+            inputDelegate?.textDidChange(self)
+        }
+        let from = storageOffset(range.location), to = storageOffset(range.location + range.length)
+        guard let start = position(from: beginningOfDocument, offset: from),
+              let end = position(from: beginningOfDocument, offset: max(from, to)),
+              let target = textRange(from: start, to: end) else { return }
+        let spaced = !name.unicodeScalars.contains(where: CapsuleText.isUnspaced)
+        replace(target, withText: spaced ? name + " " : name)
+        delegate?.textViewDidChange?(self)
     }
 
     // MARK: Copy, cut and paste carry plain text

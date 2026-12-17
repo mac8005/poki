@@ -36,7 +36,7 @@ enum HomeMotion {
     static func flight(_ reduce: Bool) -> Animation { paced(reduce ? fade : .smooth(duration: 0.35)) }
     /// The message field taking the home page up, or letting it down: the greeting and Poki's picture
     /// over it move on this one animation.
-    static let lift = Animation.smooth(duration: 0.3)
+    static let lift = Animation.interpolatingSpring(mass: 3, stiffness: 1000, damping: 500, initialVelocity: 0)
 
     static func ground(_ reduce: Bool) -> Animation { paced(reduce ? fade : .easeInOut(duration: 0.45).delay(0.06)) }
     static func pills(_ home: Bool, _ reduce: Bool) -> Animation {
@@ -150,8 +150,7 @@ extension View {
 /// under it on the same animation (`HomeMotion.flight`), and a new conversation brings both back;
 /// with Reduce Motion it is just there. While the message field takes the home page up, the picture
 /// moves with the greeting on the page's own animation. It is one view all the way, and the bear in it
-/// is drawn at one size, so nothing is made again on the way. A tap says hi and opens Poki's
-/// card. In the chat VoiceOver reads the top bar's Poki instead, which is the same button.
+/// is drawn at one size, so nothing is made again on the way.
 struct PokiFlight: View {
     var sizes = HomeSizes()
     var status: PokiStatus
@@ -160,8 +159,8 @@ struct PokiFlight: View {
     var places: [PicturePlace: CGRect]
     var pokes: Int
     var tap: () -> Void
-    /// The bottom of the picture over the greeting, in global points, for Poki's card to open under it.
-    var landed: (CGFloat) -> Void = { _ in }
+    var openModel: () -> Void = {}
+    var openCustomization: (() -> Void)? = nil
     /// How far the picture rises from over the greeting to the top bar, for the greeting to rise with it.
     var travel: (CGFloat) -> Void = { _ in }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -169,22 +168,39 @@ struct PokiFlight: View {
     var body: some View {
         let side = home ? sizes.homeAvatar : sizes.avatar
         if let place = places[home ? .home : .top] {
-            Button(action: tap) {
-                PokiPicture(mood: status.mood, side: side, pokes: pokes).contentShape(.circle)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(verbatim: "Poki, " + PokiStatusCopy.word(status)))
-            .accessibilityIdentifier("home.poki")
-            .accessibilityHidden(!home)
-            .onGeometryChange(for: CGFloat?.self) { home ? $0.frame(in: .global).maxY : nil } action: {
-                if let bottom = $0 { landed(bottom) }
-            }
-            .position(x: place.midX, y: place.midY)
-            // The greeting's own animations, so the two move as one. A place that moves for any other
-            // reason (the keyboard) moves in that change's animation, as the greeting does.
-            .animation(reduceMotion ? nil : HomeMotion.lift, value: writing)
-            .animation(reduceMotion ? nil : HomeMotion.flight(false), value: home)
-            .onChange(of: rise, initial: true) { if home, let rise { travel(rise) } }
+            PokiPicture(mood: status.mood, side: side, pokes: pokes)
+                .accessibilityHidden(true)
+                .overlay {
+                    if home {
+                        PokiMenu(openModel: openModel, tapped: tap, openCustomization: openCustomization,
+                                 anchor: .below(),
+                                 accessibilityLabel: "Poki, " + PokiStatusCopy.word(status),
+                                 accessibilityIdentifier: "home.poki") {
+                            Color.clear.frame(width: side, height: side).contentShape(.circle)
+                        }
+                        // The one-time hint that the picture opens the menu, on a view of its own so the
+                        // picture and its bear are never made again when it comes and goes.
+                        .background {
+                            if !writing { Color.clear.popoverTip(PokiMenuTip(), arrowEdge: .top) }
+                        }
+                    } else if let openCustomization {
+                        Button {
+                            tap()
+                            openCustomization()
+                        } label: {
+                            Color.clear.frame(width: side, height: side).contentShape(.circle)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Customize Poki"))
+                        .accessibilityIdentifier("chat.header.avatar")
+                    }
+                }
+                .position(x: place.midX, y: place.midY)
+                // The greeting's own animations, so the two move as one. A place that moves for any other
+                // reason (the keyboard) moves in that change's animation, as the greeting does.
+                .animation(reduceMotion ? nil : HomeMotion.lift, value: writing)
+                .animation(reduceMotion ? nil : HomeMotion.flight(false), value: home)
+                .onChange(of: rise, initial: true) { if home, let rise { travel(rise) } }
         }
     }
 
@@ -200,7 +216,13 @@ struct PokiFlight: View {
 /// On the home page the picture is over the greeting and the bar's middle is empty.
 struct PokiHead: View {
     var sizes = HomeSizes()
+    var status: PokiStatus
     var home: Bool
+    /// Settings › Models, for the menu's Add Model.
+    var openModel: () -> Void = {}
+    /// A tap on the pill: the bear says hi while the menu opens.
+    var openDetails: () -> Void = {}
+    var openCustomization: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -210,11 +232,29 @@ struct PokiHead: View {
             // its place stays, and the bar keeps its height on both pages.
             ZStack {
                 if !home {
-                    Text(verbatim: "Poki")
-                        .font(.caption.weight(.semibold)).foregroundStyle(Color(.label))
+                    // The menu is the name pill alone: the system draws its own glass around a menu's
+                    // label in a glass group, and a label that held the picture's place too put the
+                    // whole of Poki in one pill. The glass is on the menu, so it opens from the pill.
+                    // Anchored as the picture's menu is, so its opening is seen (a SwiftUI menu's tap is
+                    // not, on iOS 27) and opening it here also retires the hint on the home page.
+                    PokiMenu(openModel: openModel, tapped: openDetails, openCustomization: openCustomization,
+                             anchor: .below(spacing: 6),
+                             accessibilityLabel: "Poki, " + PokiStatusCopy.word(status),
+                             accessibilityIdentifier: "chat.header.details") {
+                        // The chevron says the name opens a menu, as a title menu does in the system's apps.
+                        HStack(spacing: 3) {
+                            Text(verbatim: "Poki")
+                                .font(.allo(.caption, .semibold)).foregroundStyle(Color(.label))
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.bold)).imageScale(.small)
+                                .foregroundStyle(.secondary)
+                        }
                         .padding(.horizontal, 12).frame(minHeight: 24)
-                        .glassSurface(in: Capsule())
-                        .glassAppearing()
+                        .contentShape(Capsule())
+                    }
+                    .glassSurface(in: Capsule())
+                    .glassAppearing()
+                    .accessibilityShowsLargeContentViewer { Text(verbatim: "Poki") }
                 }
             }
             .frame(minHeight: 24)
@@ -246,8 +286,11 @@ struct ChatTopBar: View {
     /// Opens the conversations (the drawer on iPhone); nil where the list is always beside the chat.
     var openThreads: (() -> Void)?
     var newConversation: () -> Void
-    /// A tap on Poki: the bear says hi while its card opens.
+    /// A tap on Poki's name opens the status card.
     var openDetails: () -> Void
+    /// Settings › Models, for the menu's Add Model.
+    var openModel: () -> Void = {}
+    var openCustomization: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Taps on New Conversation on the home page, for a light tap in the hand.
     @State private var homeTaps = 0
@@ -283,18 +326,11 @@ struct ChatTopBar: View {
                 }
             }
             .padding(.top, (sizes.avatar - sizes.button) / 2)
-            Button(action: openDetails) {
-                PokiHead(home: home).contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .allowsHitTesting(!home)
-            .accessibilityHidden(home)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: "Poki, " + PokiStatusCopy.word(status)))
-            .accessibilityAddTraits(.isButton)
-            .accessibilityIdentifier("chat.header.details")
-            .accessibilityShowsLargeContentViewer()
-            .padding(.horizontal, sizes.button + 12)
+            PokiHead(status: status, home: home, openModel: openModel, openDetails: openDetails,
+                     openCustomization: openCustomization)
+                .allowsHitTesting(!home)
+                .accessibilityHidden(home)
+                .padding(.horizontal, sizes.button + 12)
         }
         .glassGroup()
         .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 4)
@@ -305,7 +341,7 @@ struct ChatTopBar: View {
 
     private func glyph(_ symbol: String, dim: Bool = false) -> some View {
         Image(systemName: symbol)
-            .font(.body.weight(.semibold))
+            .font(.allo(.body, .semibold))
             .foregroundStyle(Color(.label).opacity(dim ? 0.35 : 1))
             .frame(width: sizes.button, height: sizes.button)
             .contentShape(.circle)
@@ -323,7 +359,7 @@ struct UpdatePill: View {
                 Image(systemName: "arrow.down.circle.fill").foregroundStyle(Tint.blue)
                 Text("Update Available").foregroundStyle(Color(.label))
             }
-            .font(.subheadline.weight(.medium))
+            .font(.allo(.subheadline, .medium))
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 8)
             .padding(.horizontal, 16).frame(minHeight: 44)
@@ -346,7 +382,7 @@ enum HomeIdea {
     private static func idea(_ app: String, _ text: String) -> HomeShortcut? {
         guard let capsule = AppCapsule.catalog.first(where: { $0.names.contains(app) }), let shown = ShortcutApp.named(capsule.id) else { return nil }
         return HomeShortcut(key: HomeShortcuts.normalize(text), app: shown.id, appName: shown.name, text: text,
-                            prompt: CapsuleText.prefill(app: app, sentence: text))
+                            prompt: CapsuleText.prefill(app: shown.name, sentence: text))
     }
     /// An app by its bundle ID, the action its pill shows and the whole request a tap puts in the field.
     private static func idea(app: String, _ text: String, prompt: String) -> HomeShortcut? {
@@ -380,16 +416,26 @@ enum HomeIdea {
     /// the English set. A tap only fills the field and the caret lands at the end, so a request that
     /// needs a contact, a topic, a product or a place ends where that goes, for the owner to finish.
     private static var simplifiedChinese: [HomeShortcut] {
-        [idea(app: "com.tencent.xin", "发消息", prompt: "用微信发一条消息给"),
-         idea(app: "com.taobao.taobao4iphone", "查物流", prompt: "打开淘宝，看看我最近一单的物流到哪了"),
-         idea(app: "com.dianping.dpscope", "找附近餐厅", prompt: "用大众点评找附近评分高的餐厅"),
-         idea(app: "com.meituan.itakeaway", "点外卖", prompt: "打开美团外卖，帮我看看附近有什么好吃的"),
-         idea(app: "com.xunmeng.pinduoduo", "查订单", prompt: "打开拼多多，看看我的订单到哪了"),
-         idea(app: "com.xingin.discover", "搜攻略", prompt: "在小红书搜一下攻略："),
-         idea(app: "com.taobao.fleamarket", "看我的闲置", prompt: "打开闲鱼，看看我发布的闲置有没有新消息"),
-         idea(app: "com.360buy.jdmobile", "查价格", prompt: "在京东查一下价格："),
-         idea(app: "com.baidu.map", "导航回家", prompt: "打开百度地图，导航回家"),
-         idea(app: "com.autonavi.amap", "查路线", prompt: "打开高德地图，查一下路线，目的地是")].compactMap { $0 }
+        [idea(app: "com.tencent.xin", AppLocalization.text(LocalizedStringResource("Send a message")),
+              prompt: AppLocalization.text(LocalizedStringResource("Send a WeChat message to "))),
+         idea(app: "com.taobao.taobao4iphone", AppLocalization.text(LocalizedStringResource("Check delivery")),
+              prompt: AppLocalization.text(LocalizedStringResource("Open Taobao and check the delivery status of my latest order"))),
+         idea(app: "com.dianping.dpscope", AppLocalization.text(LocalizedStringResource("Find nearby restaurants")),
+              prompt: AppLocalization.text(LocalizedStringResource("Find top-rated nearby restaurants on Dianping"))),
+         idea(app: "com.meituan.itakeaway", AppLocalization.text(LocalizedStringResource("Order takeout")),
+              prompt: AppLocalization.text(LocalizedStringResource("Open Meituan Waimai and find good food nearby"))),
+         idea(app: "com.xunmeng.pinduoduo", AppLocalization.text(LocalizedStringResource("Check orders")),
+              prompt: AppLocalization.text(LocalizedStringResource("Open Pinduoduo and check my order status"))),
+         idea(app: "com.xingin.discover", AppLocalization.text(LocalizedStringResource("Search guides")),
+              prompt: AppLocalization.text(LocalizedStringResource("Search Xiaohongshu for guides: "))),
+         idea(app: "com.taobao.fleamarket", AppLocalization.text(LocalizedStringResource("View my listings")),
+              prompt: AppLocalization.text(LocalizedStringResource("Open Xianyu and check for new messages on my listings"))),
+         idea(app: "com.360buy.jdmobile", AppLocalization.text(LocalizedStringResource("Check prices")),
+              prompt: AppLocalization.text(LocalizedStringResource("Check the price on JD: "))),
+         idea(app: "com.baidu.map", AppLocalization.text(LocalizedStringResource("Navigate home")),
+              prompt: AppLocalization.text(LocalizedStringResource("Open Baidu Maps and navigate home"))),
+         idea(app: "com.autonavi.amap", AppLocalization.text(LocalizedStringResource("Check routes")),
+              prompt: AppLocalization.text(LocalizedStringResource("Open Amap and check the route to ")))].compactMap { $0 }
     }
 }
 
@@ -416,8 +462,9 @@ enum HomeGreeting {
 }
 
 /// The greeting as the home page draws it, for the time `date` falls in: the hello in ink and the
-/// question in grey under it, centred under Poki's picture. System Semibold 28 tracked in by 0.6,
-/// with no space between the lines.
+/// question in grey under it, centred under Poki's picture. Allo Rounded Bold 28, prominent text as
+/// the conversations' "Poki" title is (the owner, Nov 20 2026: it was the system font), tracked in a
+/// little, with no space between the lines.
 struct HomeGreetingView: View {
     var date: Date
     @Environment(\.colorScheme) private var scheme
@@ -432,8 +479,8 @@ struct HomeGreetingView: View {
                 .foregroundStyle(dark ? Color(hex: 0x8D8D87) : Color(hex: 0x6F6F69))
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .font(.system(size: size, weight: .semibold))
-        .tracking(-0.6 * size / 28)
+        .font(Prominent.font(size: 28, relativeTo: .title, .bold))
+        .tracking(-0.3 * size / 28)
         .multilineTextAlignment(.center)
         // Read as one sentence: in Chinese the hello's comma runs on into the question.
         .accessibilityElement(children: .ignore)
@@ -453,6 +500,8 @@ struct HomePage<Footer: View>: View {
     var writing = false
     /// How far Poki's picture rises into the top bar as the conversation begins: the greeting rises with it.
     var rise: CGFloat = 0
+    var sessionStore: SessionStore = .shared
+    var shortcutStore: HomeShortcutStore = .shared
     var pick: (String) -> Void
     @ViewBuilder var footer: () -> Footer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -461,7 +510,6 @@ struct HomePage<Footer: View>: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    private let shortcutStore = HomeShortcutStore.shared
     /// Picked as the page comes in, so it does not change while you look at it.
     @State private var greetedAt = Date.now
     /// The pill whose menu is open, and where it is on the screen: both rows stand still under it.
@@ -493,11 +541,13 @@ struct HomePage<Footer: View>: View {
                 content(inset: inset, height: geometry.size.height, scrolls: false)
             }
         }
-        .task(id: SessionStore.shared.sessions.count) {
-            shortcutStore.refresh(sessions: SessionStore.shared.sessions, routines: RoutineStore.shared.routines)
+        .task(id: sessionStore.sessions.count) {
+            shortcutStore.refreshInBackground(sessions: sessionStore.sessions, routines: { RoutineStore.shared.routines })
         }
-        .onChange(of: AppLocalization.language) { _, _ in
-            shortcutStore.refresh(sessions: SessionStore.shared.sessions, routines: RoutineStore.shared.routines)
+        // The owner's habits and the recent tape, on this iPhone (at most every half hour).
+        .task { await SensesSuggestions.shared.refresh() }
+        .onChange(of: AppLocalization.language, initial: true) { _, _ in
+            shortcutStore.refreshInBackground(sessions: sessionStore.sessions, routines: { RoutineStore.shared.routines })
         }
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { page = $0 }
         // The menu, over the pill (the owner: it opened under the pill, on the message field). The
@@ -541,6 +591,7 @@ struct HomePage<Footer: View>: View {
             .opacity(home ? 1 : 0)
             .offset(y: home || reduceMotion ? 0 : -rise)
             .animation(HomeMotion.flight(reduceMotion), value: home)
+            .animation(reduceMotion ? nil : HomeMotion.lift, value: writing)
             .onChange(of: home) { _, shown in if shown { greetedAt = .now } }
 
             Spacer(minLength: 24)
@@ -557,13 +608,16 @@ struct HomePage<Footer: View>: View {
                     }
                 }
                 .padding(.top, 2)
+                .logStartupAppearance(.suggestions)
                 .padding(.horizontal, typeSize.isAccessibilitySize ? 18 : 0)
                 // A sideways drag on the rows scrolls them; it does not pull the drawer out.
                 .scrollsSideways(home && !typeSize.isAccessibilitySize)
                 .opacity(home ? 1 : 0)
                 .offset(y: home || reduceMotion ? 0 : 14)
                 .animation(HomeMotion.pills(home, reduceMotion), value: home)
-                .transition(.opacity)
+                // They go and come back with the keyboard, on its own curve: a fade, a slight scale
+                // and a small drop toward the field (the owner, Nov 21 2026: they jumped).
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)).combined(with: .offset(y: 10)))
             }
             Spacer().frame(height: 34)
         }
@@ -591,8 +645,14 @@ struct HomePage<Footer: View>: View {
     /// once. The two ends fade out over 32 points, glass included. The first row starts a little way
     /// along, so the two rows do not line up.
     private func row(_ ideas: [HomeShortcut], at index: Int, speed: Double, start: CGFloat) -> some View {
-        Marquee(speed: speed, spacing: 8, start: start, edgeFade: 32, running: !reduceMotion && !DeviceStrain.shared.resting && !writing && !PerfSwitch.on(.pillsStill),
-                active: home && scenePhase == .active && !covered, loops: !voiceOver, stopped: busy) {
+        let signature = MarqueeRowSignature(
+            ideas: ideas.map { MarqueeIdeaKey(id: $0.id, app: $0.app, appName: $0.appName, text: $0.text, icon: $0.icon) },
+            locked: busy
+        )
+        return Marquee(speed: speed, spacing: 8, start: start, edgeFade: 32,
+                       signature: signature,
+                       running: !reduceMotion && !DeviceStrain.shared.resting && !writing && !PerfSwitch.on(.pillsStill),
+                       active: home && scenePhase == .active && !covered, loops: !voiceOver, stopped: busy) {
             ForEach(ideas) { idea in shortcut(idea, row: index) }
         }
     }
@@ -649,9 +709,9 @@ private struct ShortcutPill: View {
                     : AnyLayout(HStackLayout(spacing: 5))
                 layout {
                     if !idea.appName.isEmpty {
-                        Text(verbatim: idea.appName).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.label))
+                        Text(verbatim: idea.appName).font(.allo(.subheadline, .semibold)).foregroundStyle(Color(.label))
                     }
-                    Text(verbatim: idea.text).font(.subheadline).foregroundStyle(Color(.label).opacity(0.7))
+                    Text(verbatim: idea.text).font(.allo(.subheadline)).foregroundStyle(Color(.label).opacity(0.7))
                 }
                 .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
                 .fixedSize(horizontal: false, vertical: true)
@@ -720,7 +780,7 @@ private struct ShortcutMenu: View {
                 Image(systemName: symbol).frame(width: 24)
                 Text(title).frame(maxWidth: .infinity, alignment: .leading)
             }
-            .font(.body).foregroundStyle(ink)
+            .font(.allo(.body)).foregroundStyle(ink)
             .padding(.horizontal, 18).frame(minHeight: 46).contentShape(.rect)
         }
         .buttonStyle(ShortcutRowStyle())
@@ -738,8 +798,22 @@ private struct ShortcutMenu: View {
 /// and, in dark mode, has a fine dark edge), so the owner chooses from the two side by side first. Until
 /// then the pills stay live glass. `drawnByDefault` turns the drawn surface on for every build;
 /// `-pokiPerf drawnPills` turns it on in a debug build, and `pillsNoGlass` draws no surface at all.
+/// Lightweight content signature for `Marquee` so unrelated parent redraws do not rebuild all pill copies.
+private struct MarqueeIdeaKey: Hashable {
+    var id: String
+    var app: String
+    var appName: String
+    var text: String
+    var icon: String?
+}
+
+private struct MarqueeRowSignature: Hashable {
+    var ideas: [MarqueeIdeaKey]
+    var locked: Bool
+}
+
 enum PillLook {
-    static let drawnByDefault = false
+    static let drawnByDefault = true
     static var drawn: Bool { (drawnByDefault || PerfSwitch.on(.drawnPills)) && !PerfSwitch.on(.pillsNoGlass) }
     static var live: Bool { !drawn && !PerfSwitch.on(.pillsNoGlass) }
 }

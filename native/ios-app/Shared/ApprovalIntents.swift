@@ -9,6 +9,10 @@ import Foundation
 struct ApprovalDecision: Hashable, Sendable {
     let approvalID: String
     let approved: Bool
+    /// Allow this step and turn asking off (Don’t Ask Again).
+    var stopAsking = false
+    /// Wait for the Dynamic Island to fold before forwarding input (true on Live Activity buttons).
+    var waitForIslandCollapse = true
 }
 
 /// A LiveActivityIntent runs in the app's process, so the button hands its decision straight to
@@ -16,7 +20,7 @@ struct ApprovalDecision: Hashable, Sendable {
 /// AppModel installed itself, the bridge has no handler and the decision goes to the mailbox.
 @MainActor
 enum ApprovalIntentBridge {
-    typealias Handler = @MainActor @Sendable (ApprovalDecision) -> Bool
+    typealias Handler = @MainActor @Sendable (ApprovalDecision) async -> Bool
 
     private static var handler: Handler?
 
@@ -24,13 +28,13 @@ enum ApprovalIntentBridge {
         self.handler = handler
     }
 
-    static func submit(_ decision: ApprovalDecision) {
-        if handler?(decision) != true { ApprovalMailbox.post(decision) }
+    static func submit(_ decision: ApprovalDecision) async {
+        if await handler?(decision) != true { ApprovalMailbox.post(decision) }
     }
 }
 
 /// PokiCore sends no input at all while an approval is pending, so the automation cannot press this
-/// button itself. Allow asks for Face ID or the passcode first. None of the three intents opens
+/// button itself. Allow asks for Face ID or the passcode first. None of the approval intents opens
 /// Poki (`openAppWhenRun` is false): the owner stays in the app the agent is working in, and the
 /// next step lands there.
 struct ApproveActionIntent: LiveActivityIntent {
@@ -47,7 +51,28 @@ struct ApproveActionIntent: LiveActivityIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        ApprovalIntentBridge.submit(ApprovalDecision(approvalID: approvalID, approved: true))
+        await ApprovalIntentBridge.submit(ApprovalDecision(approvalID: approvalID, approved: true))
+        return .result()
+    }
+}
+
+/// Don’t Ask Again: lets this step through and turns approvals off, so it allows more than Allow does
+/// and asks for Face ID or the passcode the same way.
+struct StopAskingIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Allow and stop asking"
+    static let description = IntentDescription("Lets the agent do the step that is waiting for you and turns approvals off.")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+    static let openAppWhenRun = false
+    static let isDiscoverable = false
+
+    @Parameter(title: "Approval") var approvalID: String
+
+    init() {}
+    init(approvalID: String) { self.approvalID = approvalID }
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await ApprovalIntentBridge.submit(ApprovalDecision(approvalID: approvalID, approved: true, stopAsking: true))
         return .result()
     }
 }
@@ -66,13 +91,14 @@ struct DenyActionIntent: LiveActivityIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        ApprovalIntentBridge.submit(ApprovalDecision(approvalID: approvalID, approved: false))
+        await ApprovalIntentBridge.submit(ApprovalDecision(approvalID: approvalID, approved: false))
         return .result()
     }
 }
 
-/// Stop runner on the Live Activity: stops the runner (and with it iOS's automation banner) until an
-/// agent's next request. No authentication: stopping is always safe.
+/// Stop on the Live Activity: stops the talk, the task and the runner (and with it iOS's automation
+/// banner) until an agent's next request, and ends the Live Activity. No authentication: stopping is
+/// always safe.
 struct StopRunnerIntent: LiveActivityIntent {
     static let title: LocalizedStringResource = "Stop runner"
     static let openAppWhenRun = false
@@ -129,18 +155,26 @@ enum ApprovalMailbox {
         return id
     }
     private static let key = "approval.decisions"
+    /// The ids among them answered with Don’t Ask Again.
+    private static let stopKey = "approval.decisions.stop"
 
     static func post(_ decision: ApprovalDecision) {
         var decisions = SharedContainer.defaults.dictionary(forKey: key) as? [String: Bool] ?? [:]
         decisions[decision.approvalID] = decision.approved
         SharedContainer.defaults.set(decisions, forKey: key)
+        if decision.stopAsking {
+            let stopping = SharedContainer.defaults.stringArray(forKey: stopKey) ?? []
+            SharedContainer.defaults.set(stopping + [decision.approvalID], forKey: stopKey)
+        }
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFNotificationName(notification as CFString), nil, nil, true)
     }
 
     /// Takes every decision posted so far, once.
     static func drain() -> [ApprovalDecision] {
         let decisions = SharedContainer.defaults.dictionary(forKey: key) as? [String: Bool] ?? [:]
+        let stopping = Set(SharedContainer.defaults.stringArray(forKey: stopKey) ?? [])
         SharedContainer.defaults.removeObject(forKey: key)
-        return decisions.map { ApprovalDecision(approvalID: $0.key, approved: $0.value) }
+        SharedContainer.defaults.removeObject(forKey: stopKey)
+        return decisions.map { ApprovalDecision(approvalID: $0.key, approved: $0.value, stopAsking: stopping.contains($0.key)) }
     }
 }

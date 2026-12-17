@@ -3,13 +3,10 @@ import UniformTypeIdentifiers
 
 struct SetupView: View {
     @EnvironmentObject var model: AppModel
-    @State private var ipa: URL?
-    @State private var choosingIPA = false
     @State private var handOff = false
     @State private var result: InstallAnswer?
-    @State private var failed: String?
     /// Set when the Apple Account is at its certificate limit: the question to put to the person.
-    @State private var certificateQuestion: String?
+    @State private var certificateQuestion: CoreError?
     @State private var checking = false
     @State private var channelError: String?
 
@@ -18,20 +15,17 @@ struct SetupView: View {
     var body: some View {
         Form {
             HeroSection {
-                PageHero(symbol: nil, title: "Set Up Poki", subtitle: "Poki Setup signs Poki with your Apple Account, installs it on your iPhone and keeps it signed.")
+                PageHero(symbol: nil, title: localized("Set Up Poki"), subtitle: localized("Poki Setup signs Poki with your Apple Account, installs it on your iPhone or iPad and keeps it signed."))
             }
             phoneSection
             accountSection
             appSection
-            if let steps = model.steps["install"], !steps.isEmpty {
-                Section("Progress") { StepsView(steps: steps) }
-            }
             if let result { resultSection(result) }
         }
         .pokiPage()
         .task { await model.refreshChannels() }
-        .alert("Replace the Certificate?", isPresented: Binding(get: { certificateQuestion != nil }, set: { if !$0 { certificateQuestion = nil } })) {
-            Button("Replace Certificate", role: .destructive) {
+        .alert(localized("Replace the Certificate?"), isPresented: Binding(get: { certificateQuestion != nil }, set: { if !$0 { certificateQuestion = nil } })) {
+            Button(localized("Replace Certificate"), role: .destructive) {
                 Task {
                     do {
                         try await model.approveCertificateReplacement()
@@ -39,22 +33,19 @@ struct SetupView: View {
                     } catch { model.report(error) }
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button(localized("Cancel"), role: .cancel) {}
         } message: {
-            Text(certificateQuestion ?? "")
-        }
-        .fileImporter(isPresented: $choosingIPA, allowedContentTypes: [UTType(filenameExtension: "ipa") ?? .data]) { r in
-            if case .success(let url) = r { ipa = url }
+            Text(certificateQuestion?.localizedDescription ?? "")
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     Task { await install() }
                 } label: {
-                    Label("Install Poki", systemImage: "arrow.down.app")
+                    Label(localized("Install Poki"), systemImage: "arrow.down.app")
                 }
                 .disabled(!canInstall)
-                .help("Sign Poki with your Apple Account and install it on the iPhone")
+                .help(localized("Sign Poki with your Apple Account and install it on the device"))
             }
         }
     }
@@ -66,8 +57,8 @@ struct SetupView: View {
             if let err = model.phonesError {
                 Label {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Poki Setup can't see iPhones right now")
-                        Text(err.message).font(.callout).foregroundStyle(.secondary)
+                        Text(localized("Poki Setup can't see devices right now"))
+                        Text(err.localizedDescription).font(.callout).foregroundStyle(.secondary)
                     }
                 } icon: {
                     Image(systemName: "cable.connector.slash").foregroundStyle(.orange)
@@ -79,8 +70,8 @@ struct SetupView: View {
                         .foregroundStyle(Color.pokiBlue)
                         .frame(width: 40)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Connect your iPhone").font(.headline)
-                        Text("Use a cable, unlock the iPhone and tap Trust when it asks.")
+                        Text(localized("Connect your iPhone or iPad")).font(.headline)
+                        Text(localized("Use a cable, unlock the device and tap Trust when it asks."))
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -89,20 +80,20 @@ struct SetupView: View {
                 .padding(.vertical, 4)
             } else {
                 if model.phones.count > 1 {
-                    Picker("iPhone", selection: Binding(get: { model.selectedPhone?.id ?? "" }, set: { model.selectedUDID = $0 })) {
+                    Picker(localized("Device"), selection: Binding(get: { model.selectedPhone?.id ?? "" }, set: { model.selectedUDID = $0 })) {
                         ForEach(model.phones) { Text($0.title).tag($0.id) }
                     }
                 }
                 if let row = model.selectedPhone { phoneRows(row) }
             }
         } header: {
-            Text("iPhone")
+            Text(localized("Device"))
         }
     }
 
     @ViewBuilder private func phoneRows(_ row: PhoneRow) -> some View {
         HStack(spacing: 14) {
-            Image(systemName: "iphone.gen3")
+            Image(systemName: deviceSymbol(row.facts?.productType, name: row.title))
                 .font(.system(size: 30, weight: .light))
                 .foregroundStyle(Color.pokiBlue)
                 .frame(width: 40)
@@ -111,27 +102,27 @@ struct SetupView: View {
                 if let f = row.facts {
                     Text("iOS \(f.ios) · \(f.productType)").font(.callout).foregroundStyle(.secondary)
                 } else if let e = row.error {
-                    Text(e).font(.callout).foregroundStyle(.secondary)
+                    Text(progressLine(e)).font(.callout).foregroundStyle(.secondary)
                 }
             }
         }
         .padding(.vertical, 4)
         if let f = row.facts {
-            LabeledContent("Trusts This Mac") {
+            LabeledContent(localized("Trusts This Mac")) {
                 if f.pairedWithThisComputer {
-                    statusText("Yes", .green)
+                    statusText(localized("Yes"), .green)
                 } else {
-                    Button("Pair") { Task { await run { try await model.pair(udid: f.udid) } } }
+                    Button(localized("Pair")) { Task { await run { try await model.pair(udid: f.udid) } } }
                         .disabled(model.busyJobs.contains("pair"))
                 }
             }
-            LabeledContent("Developer Mode") {
+            LabeledContent(localized("Developer Mode")) {
                 switch f.developerMode {
-                case .some(true): statusText("On", .green)
+                case .some(true): statusText(localized("On"), .green)
                 case .some(false):
-                    Button("Turn On…") { Task { await run { try await model.enableDeveloperMode(udid: f.udid) } } }
+                    Button(localized("Turn On…")) { Task { await run { try await model.enableDeveloperMode(udid: f.udid) } } }
                         .disabled(model.busyJobs.contains("devmode"))
-                case .none: Text("Checked during setup").foregroundStyle(.secondary)
+                case .none: Text(localized("Checked during setup")).foregroundStyle(.secondary)
                 }
             }
             if let s = model.steps["devmode"], !s.isEmpty, model.busyJobs.contains("devmode") { StepsView(steps: s) }
@@ -154,21 +145,44 @@ struct SetupView: View {
     // MARK: Account
 
     @ViewBuilder private var accountSection: some View {
-        Section("Apple Account") {
+        Section(localized("Apple Account")) {
             if let a = model.account, a.signedIn {
-                LabeledContent("Signed In As") { Text(a.name ?? a.appleId ?? "").foregroundStyle(.secondary) }
+                LabeledContent(localized("Signed In As")) { Text(a.name ?? a.appleId ?? "").foregroundStyle(.secondary) }
                 if model.teams.count > 1 {
-                    Picker("Team", selection: Binding(get: { a.teamId ?? model.teams.first?.teamId ?? "" }, set: { id in
+                    Picker(localized("Team"), selection: Binding(get: { a.teamId ?? model.teams.first?.teamId ?? "" }, set: { id in
                         if let t = model.teams.first(where: { $0.teamId == id }) { Task { await model.chooseTeam(t) } }
                     })) {
-                        ForEach(model.teams) { t in Text(t.isFree ? "\(t.name) (free)" : t.name).tag(t.teamId) }
+                        ForEach(model.teams) { t in Text(t.isFree ? localized("\(t.name) (free)") : t.name).tag(t.teamId) }
                     }
                 } else if let t = model.teams.first {
-                    LabeledContent("Team") { Text(t.isFree ? "\(t.name), free (7-day apps)" : t.name).foregroundStyle(.secondary) }
+                    LabeledContent(localized("Team")) { Text(t.isFree ? localized("\(t.name), free (7-day apps)") : t.name).foregroundStyle(.secondary) }
+                }
+                if model.account?.pendingFactor != nil {
+                    Button(localized("Enter 6-Digit Verification Code…")) { model.needsCode = true }
+                }
+            } else if let err = model.accountError {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(localized("Could not read your saved Apple Account"))
+                            if err.kind == "keychain" {
+                                Text(localized("When macOS asks for keychain access, enter your Mac login password and choose “Always Allow”, then retry."))
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            Text(err.localizedDescription)
+                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                    } icon: {
+                        Image(systemName: "key.slash").foregroundStyle(.orange)
+                    }
+                    HStack {
+                        Spacer()
+                        Button(localized("Retry")) { Task { await model.refreshAccount() } }
+                    }
                 }
             } else {
-                LabeledContent("Sign in with the Apple Account Poki is signed for") {
-                    Button("Sign In…") { model.page = .account }
+                LabeledContent(localized("Sign in with the Apple Account Poki is signed for")) {
+                    Button(localized("Sign In…")) { model.page = .account }
                 }
             }
         }
@@ -211,21 +225,21 @@ struct SetupView: View {
 
     @ViewBuilder private var appSection: some View {
         Section {
-            // What gets installed: the channel, with the release under it (or the IPA file picked).
+            // What gets installed: the channel, with the release under it. Test builds and IPA
+            // files are under Developer.
             Picker(selection: channelChoice) {
-                ForEach(model.channels) { c in Text(c.title).tag(c.id) }
+                ForEach(model.channels) { c in Text(c.displayTitle).tag(c.id) }
             } label: {
                 Text("Poki")
                 Text(installLine)
             }
-            .disabled(ipa != nil)
             // Poki Setup itself.
             LabeledContent {
                 if let u = model.update, u.newer {
-                    Button(model.installingUpdate ? "Updating…" : "Restart to Update") { Task { await installUpdate() } }
+                    Button(model.installingUpdate ? localized("Updating…") : localized("Restart to Update")) { Task { await installUpdate() } }
                         .disabled(model.installingUpdate)
                 } else {
-                    Button(checking ? "Checking…" : "Check for Updates") { Task { await checkForUpdates() } }
+                    Button(checking ? localized("Checking…") : localized("Check for Updates")) { Task { await checkForUpdates() } }
                         .disabled(checking)
                 }
             } label: {
@@ -234,29 +248,29 @@ struct SetupView: View {
             }
             HStack {
                 Menu {
-                    Button(ipa == nil ? "Install from an IPA File…" : "Choose Another IPA File…") { choosingIPA = true }
-                    if ipa != nil { Button("Use the Release Instead") { ipa = nil } }
-                    Divider()
-                    Toggle("Also Show a QR Code for Wi-Fi Pairing", isOn: $handOff)
+                    Toggle(localized("Also Show a QR Code for Wi-Fi Pairing"), isOn: $handOff)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("More install options")
+                .help(localized("More install options"))
                 Spacer()
                 Button {
                     Task { await install() }
                 } label: {
-                    Text(installing ? "Installing…" : "Install Poki").frame(minWidth: 140)
+                    Text(installing ? localized("Installing…") : localized("Install Poki")).frame(minWidth: 140)
                 }
                 .pokiProminentButton()
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
                 .disabled(!canInstall)
             }
-            if let message = failed ?? channelError {
+            if let steps = model.steps["install"], !steps.isEmpty, certificateQuestion == nil {
+                JobProgress(steps: steps, running: installing, weights: JobProgress.install, doneTitle: localized("Poki is installed"), detailsOnly: result != nil)
+            }
+            if let message = channelError ?? model.latestError {
                 Text(message).font(.callout).foregroundStyle(.red).textSelection(.enabled)
             }
         } header: {
@@ -266,58 +280,59 @@ struct SetupView: View {
         }
     }
 
-    /// The line under "Poki": what Install will put on the iPhone.
+    /// The line under "Poki": what Install will put on the device.
     private var installLine: String {
-        if let ipa { return "From \(ipa.lastPathComponent)" }
         if let latest = model.latest { return buildLine(latest) }
-        return "No release published yet"
+        return model.latestError == nil ? localized("Checking for a Poki release…") : localized("Could Not Check for a Poki Release")
     }
 
     /// The line under "Poki Setup": its version, or what the last check found.
     private var setupLine: String {
         let version = displayVersion(model.info?.version ?? "")
         guard let update = model.update else { return version }
-        return update.newer ? "\(version), \(displayVersion(update.latest ?? "")) is available" : "\(version), up to date"
+        return update.newer ? localized("\(version), \(displayVersion(update.latest ?? "")) is available") : localized("\(version), up to date")
     }
 
     /// The release Install will use; says so when the chosen channel has none and a less stable one stands in.
     private func buildLine(_ r: Release) -> String {
         let id = r.channel ?? model.channel?.id ?? ""
-        let title = model.channels.first(where: { $0.id == id })?.title ?? id.capitalized
+        let title = model.channels.first(where: { $0.id == id })?.displayTitle ?? id.capitalized
         if let chosen = model.channel, !id.isEmpty, chosen.id != id {
-            return "\(title) \(r.version) (\(r.build)), no \(chosen.title) release yet"
+            return localized("\(title) \(r.version) (\(r.build)), no \(chosen.displayTitle) release yet")
         }
         return "\(r.version) (\(r.build))"
     }
 
     /// Why Install is not available yet, if it is not.
     private var footer: String? {
-        if model.account?.signedIn != true { return "Sign in first. Your Apple Account password goes to Apple only." }
-        if ipa == nil && model.latest == nil { return "No Poki release is published yet. Use ⋯ to install from the Poki IPA you downloaded (the “external” one)." }
+        if model.accountError != nil { return nil }
+        if model.account?.signedIn != true { return localized("Sign in first. Your Apple Account password goes to Apple only.") }
         return nil
     }
 
     private var canInstall: Bool {
-        !installing && model.selectedPhone?.facts != nil && model.account?.signedIn == true && (ipa != nil || model.latest != nil)
+        !installing && model.selectedPhone?.facts != nil && model.account?.signedIn == true && model.latest != nil
     }
 
     @ViewBuilder private func resultSection(_ r: InstallAnswer) -> some View {
-        Section("Done") {
-            Label("Poki \(r.record.version) is on \(r.record.phoneName). It stays signed until \(r.record.expires.formatted(date: .abbreviated, time: .shortened)).", systemImage: "checkmark.seal.fill")
+        let style = Date.FormatStyle(date: .abbreviated, time: .shortened).locale(SetupLocalization.shared.locale)
+        let expiry = r.record.expires.formatted(style)
+        Section(localized("Done")) {
+            Label(localized("Poki \(r.record.version) is on \(r.record.phoneName). It stays signed until \(expiry)."), systemImage: "checkmark.seal.fill")
                 .foregroundStyle(.primary)
             ForEach(Array(r.notes.enumerated()), id: \.offset) { _, n in
-                Text(n).font(.callout).foregroundStyle(.secondary)
+                Text(progressLine(n)).font(.callout).foregroundStyle(.secondary)
             }
-            Text("On the iPhone: open Settings › General › VPN & Device Management, trust your Apple Account, then open Poki.")
+            Text(localized("Open Poki on your device. If it says the developer is untrusted, go to Settings › General › VPN & Device Management and trust your Apple Account."))
                 .font(.callout)
             if let h = r.handoff {
                 HStack(alignment: .top, spacing: 16) {
                     QRCode(text: h.link, size: 150)
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Scan with the iPhone's Camera").font(.headline)
-                        Text("Keep the iPhone on the same Wi-Fi as this Mac. Poki opens and saves its pairing file.")
+                        Text(localized("Scan with the device's Camera")).font(.headline)
+                        Text(localized("Keep the device on the same Wi-Fi as this Mac. Poki opens and saves its pairing file."))
                             .font(.callout).foregroundStyle(.secondary)
-                        Button("Copy Link") { copyToPasteboard(h.link) }
+                        Button(localized("Copy Link")) { copyToPasteboard(h.link) }
                     }
                 }
             }
@@ -326,16 +341,13 @@ struct SetupView: View {
 
     private func install() async {
         guard let phone = model.selectedPhone else { return }
-        failed = nil
         result = nil
         do {
-            result = try await model.install(udid: phone.id, ipa: ipa, handOff: handOff)
+            result = try await model.install(udid: phone.id, ipa: nil, handOff: handOff)
         } catch let e as CoreError where e.kind == "certificate_limit" {
-            failed = e.message
-            certificateQuestion = e.message
-        } catch {
-            failed = error.localizedDescription
-        }
+            model.steps["install"] = []
+            certificateQuestion = e
+        } catch {}
     }
 
     private func run(_ body: () async throws -> Void) async {

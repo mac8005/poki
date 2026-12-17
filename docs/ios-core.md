@@ -110,6 +110,33 @@ call at a time; 4 in flight is plenty), body size, and connections per label (on
 nothing: no KV, no D1, no Durable Object storage writes, and no logs of headers, bodies or IPs. The
 Durable Object keeps only the hello's `access` list and label in the WebSocket attachment.
 
+### Local frames, v1 (USB and Wi-Fi, issue #609)
+
+Poki Setup's `poki-mcp` reaches the phone without the relay when it can: over the USB cable first
+(usbmuxd forwards TCP port 47100 to the phone, as iproxy does), then over the same Wi-Fi (the app's
+Bonjour service `_poki._tcp`, port 47100), then the relay. The phone listens while Poki is on
+(`LocalListener` in the app; `LocalLink` in PokiCore). Messages are UTF-8 lines (one JSON object per
+line, or the bare words `ping` and `pong`), at most 16 MB each.
+
+The computer has its own Ed25519 key, made once by Poki Setup; `id` = base32 of its public key, as a
+phone's `label` is. The phone listens, so the handshake runs the other way round from the relay's:
+
+1. Phone → `{"t":"challenge","v":1,"nonce":"<base64 32 bytes>","phone":"<phone label>"}`.
+2. Computer → `{"t":"hello","v":1,"key":"<base64 computer public key>","sig":"<base64>","cnonce":"<base64 32 bytes>","client":{"kind":"computer","id":"<base32 of key>","name":"<computer name>","app":"poki-mcp","version":"<version>","transport":"usb"|"wifi","agent":"<MCP clientInfo.name>"}}`.
+   `sig` signs `poki-local-v1:<phone label>:<transport>:` followed by the raw nonce bytes, so a hello
+   made for Wi-Fi is refused over USB and the other way round.
+3. A computer the owner has not allowed yet gets `{"t":"waiting"}` and the owner is asked on the phone
+   (up to 120 s). Allowed once, its key is remembered; the owner can forget it.
+4. Phone → `{"t":"ready","v":1,"phone":"<label>","key":"<base64 phone public key>","sig":"<base64>","max_body":16777216}`,
+   `sig` signing `poki-local-v1-phone:<computer id>:` followed by the raw cnonce bytes. The computer
+   checks that base32(key) is the label it paired with (Poki Setup keeps it), so it never talks to
+   another phone. Any failure is `{"t":"close","reason":"..."}` and the connection ends.
+
+After `ready`, the frames are the relay's: `req`, `res` and `cancel` as above, with no `s` field. The
+phone sets the connector header to `local:<computer id>` and `x-poki-transport` to `usb` or `wifi`
+from the handshake, never from the computer's headers. The computer sends `ping` at least every 60 s;
+the phone closes a connection that is silent for 90 s.
+
 ## 2. PokiCore Swift API, v1
 
 A Swift package (`native/ios/PokiCore`) with no UIKit or SwiftUI dependency. It builds and tests on
@@ -171,7 +198,7 @@ public enum CoreEvent: Sendable {
     case approvalRequested(Approval)          // id, app, summary, expires
     case approvalEnded(id: String, approved: Bool?)  // nil: expired
     case handoffRequested(id: String, kind: String, text: String?, app: String?)  // kind: passcode | password | verification | payment | other
-    case handoffEnded(id: String, how: String)       // "done" (the owner tapped Done) or "takenBack" ({handoff: false})
+    case handoffEnded(id: String, how: String)       // "done" (the owner tapped Done), "takenBack" ({handoff: false}), "replaced" (a new handoff), "taskEnded"
 }
 ```
 
@@ -184,9 +211,17 @@ there.
 
 The app shell maps `events` to the Live Activity and resolves approvals from the Live Activity's
 buttons (App Intents). The automation can never grant an approval. A `do` with other actions first
-withdraws the pending request, before anything of it is sent, so a tap on the Live Activity's Approve
-button lands on a request that is already gone. Only the same actions, sent again, wait for the
-decision.
+withdraws the pending request, and a grant not used yet, before anything of it is sent, so a tap on
+the Live Activity's Approve button lands on a request that is already gone. Only the same actions,
+sent again, wait for the decision. An approval covers those actions in the app in front and on the
+controls they named as the owner saw them: another app, or another type or text at the same number,
+asks again. Only a countdown in a label may run on: each time reading that changed (0:59, 1:02:03,
+59 s, 59 秒) must be lower than before and have gone down by the seconds between the read the owner
+was asked on and the latest read, within 2 s. A reading that went up by any amount asks again. Words such as left, remaining or in do not make a reading a countdown. A
+count, an amount, an account number, or a time of day that moved (10:30 to 14:30) asks again. The
+Voice tab (`clearTap`, and `tool` for its own `look` and `do`) withdraws only another request still
+waiting and leaves the agent's unused grant; the same actions it sends again keep their card. Ending the task (`finishTask`) releases any request,
+grant and handoff still open.
 
 ### Tools
 
@@ -194,8 +229,19 @@ The computer-use profile, ported from `src/cua.mjs` and `src/cua-wda.mjs`:
 
 - `look {full?}`: read the screen now.
 - `do {actions: [...], full?, finish?}`: run actions in order, then read the screen.
-- `routines {action, ...}`: the phone's saved routines and the owner's notes (see below), without touching the device.
+- `skills {action, ...}`: the phone's saved skills and the owner's notes (see below), without touching the device. `routines` still works as an alias for older clients, but it is no longer listed.
 - `status`: the relay, the runner and pending approvals, without touching the device.
+
+The iPhone app also exposes `hide_live_activity {}` to the active MCP task and to Poki's built-in
+chat. For MCP, start the task with `look` or `do` in the same session. Call the tool before taking
+a screenshot or recording. A pending approval, in-app question or hand-off blocks the call. Any later request for
+the owner still uses Poki's notifications.
+
+The activity stays hidden until the task ends and Poki returns to the foreground, either
+automatically when the task returns to Poki or when the owner reopens it. Stopping and starting
+the phone session also clears the previous task’s hidden state. In Settings › Advanced,
+turn off **Let Poki Hide the Live Activity** to disable this tool. iOS system indicators may still
+appear in a capture.
 
 Each answer is facts only: the app in front, numbered elements, what each action did (`sent`,
 `not_sent`, `unknown`), timings and a JPEG screenshot. No verdicts.
@@ -212,6 +258,9 @@ Each answer is facts only: the app in front, numbered elements, what each action
   picture-only change says how much and where (`in 3 % of it, within [372, 110, 13, 690]`), so the
   long scroll indicator iOS draws beside a two-page list fading out (seen on the simulator after a
   drag: 2-3 % in a strip at the right edge) reads as what it is without a look at the picture.
+  When a single tap or long press is sent and the next read of the same app shows no change,
+  the answer also says `touch effect: unconfirmed`. Check the expected UI state before repeating
+  the action or moving on. The `sent` receipt is about the input request.
 - **The picture and the tree are of the same moment.** The screenshot is taken first (served apart
   from WDA's queue) and the tree after it; when the tree came over 0.6 s later and time is left, the
   picture is taken again after it (`note: the picture was taken again after the tree, which came
@@ -250,11 +299,14 @@ Each answer is facts only: the app in front, numbered elements, what each action
   what is outside the list. Only an element with no part on the screen, or a point off it, is
   `not_hittable`, and nothing is sent then.
 - **Gestures.** `swipe` is a quick flick inside the biggest list on screen (or `in: n`), clear of bars
-  and anything drawn across it, away from the screen's system edges. `drag` moves at its own speed
-  (`ms`, default 400) and rests 150 ms before lifting, so the list stops where the finger stops
-  (`hold_ms` first to pick something up). `scroll_to` uses resting drags and counts a target under a
-  bar as not there yet. All three use WDA's `pressAndDragWithVelocity` (a runner without it gets
-  `dragfromtoforduration`), with a gesture's own time limit that is not counted as a runner miss.
+  and anything drawn across it, away from the screen's system edges. For page-by-page reading,
+  use `{swipe: {direction: "up", distance: "scroll"}}` one step at a time and check the next read
+  for overlap. It moves the finger across 72% of the scroll area with a slow release using W3C
+  pointer actions. `drag` moves at its own speed (`ms`, default 400) and rests 150 ms before
+  lifting (`hold_ms` first to pick something up). `scroll_to` uses resting drags and counts a
+  target under a bar as not there yet. The regular swipe and drag can use WDA's
+  `pressAndDragWithVelocity`, with `dragfromtoforduration` as a fallback for older runners.
+  Gestures have their own time limit and do not count as runner misses.
 - **WDA's waits are off.** Each new session sets `animationCoolOffTimeout` 0 and `waitForIdleTimeout`
   0.5 s. WDA otherwise waited up to 2 s after every gesture for the app to hold still, and up to 10 s
   before events for it to be idle, which an app that never stops animating used in full (2.3 to 4.3 s
@@ -289,8 +341,8 @@ Each answer is facts only: the app in front, numbered elements, what each action
   passcode, password, verification, payment, other): a step the model will not do itself (a password,
   a human verification, a checkout it was told to leave) is shown on the phone in the Live Activity
   with a Done button (`handoffRequested`). Until the owner taps Done (`handoffDone(id:)`) or the model
-  sends `{handoff: false}`, no input is sent (`not_sent`, with the picture, so the model is never
-  blind), every `look` works, `status` shows `handoff: waiting (kind) since …`, and `{wait_until:
+  sends `{handoff: false}`, no input of the agent's is sent (`not_sent`, with the picture, so the
+  model is never blind; the Voice tab acts for the owner and is not held back), every `look` works, `status` shows `handoff: waiting (kind) since …`, and `{wait_until:
   {handoff_done: true, ms?}}` waits up to 10 s. The model is told to keep polling and go on with the
   task rather than end its work; the `handoff: done at …` line is reported once. When the model
   stands down is its own call (the owner, Nov 7 2026); PokiCore decides nothing but the sensitive
@@ -331,11 +383,11 @@ Each answer is facts only: the app in front, numbered elements, what each action
   two reads match (default 3 s, at most 10 s, within the action time). Not seeing it is reported, not
   an error. There is no "paused" line after a wait.
 
-### Routines and notes (memory shared by every agent)
+### Skills and notes (memory shared by every agent)
 
 Every `do` action of a task is recorded by what it touched (role, label, identifier and the point),
-never by its number. `routines {action: "save", name, description, read?, expect?}` keeps that path
-on the phone; the next first `look` of a task in that app names the saved routines, and
+never by its number. `skills {action: "save", name, description, read?, expect?}` keeps that path
+on the phone; the next first `look` of a task in that app names the saved skills, and
 `do {actions: [{run: "name"}]}` (or `{run: {name, with: {text_1: "…"}}}`) repeats it in one call.
 
 - **A run waits for each target and never guesses.** Each step reads the tree until exactly one
@@ -345,13 +397,115 @@ on the phone; the next first `look` of a task in that app names the saved routin
 - **The end check** is up to three labels new on the last screen (or `expect`); `read: ["label"]`
   answers `label = value` from the last screen, so a lookup is one call.
 - **Typed text becomes a parameter** (`{{text_1}}`); text typed into a secure field is never kept.
-- **Self-learning**: runs, successes and the last stop are counted; two stops in a row mark a routine
+- **Self-learning**: runs, successes and the last stop are counted; two stops in a row mark a skill
   stale and it is no longer offered until it is saved again. `finish` offers to save a task of two or
-  more steps that no routine ran. Any MCP client can list, show, save, edit, rename, forget, export and
-  import routines, and `remember`/`forget_note` the owner's notes (`PokiCore.memoryBrief(for:)` gives
+  more steps that no skill ran. Any MCP client can list, show, save, edit, rename, forget, export and
+  import skills, and `remember`/`forget_note` the owner's notes (`PokiCore.memoryBrief(for:)` gives
   the on-device chat the same brief).
+- **A path is a skill sent once.** `do {actions: [{path: {goal, steps: [{tap: "Compose"}, {type: "…",
+  into: "Search"}, …]}}]}` runs up to 20 steps across screens in one call, each target named by the
+  text it shows (including numeric string labels such as `"7"`), `{label, type?, with?}`,
+  `{contains, with?}` (matching an element with row-context qualifiers for duplicate list entries),
+  or a point, never by a number from an earlier read. A step may also be a bounded visible-branch
+  selector `{choose: [{when?, tap|steps}, ...], optional?}` (up to 6 branches, up to 4 plain steps
+  each, no nesting or loops): evaluated once on the current screen, stopping immediately if a target
+  is ambiguous. Each step waits for its target as a skill's does and is held by the same approval
+  rules; `scroll_to` inside a path stops the path immediately when its target is not found so
+  downstream steps do not run blindly. Nothing is saved. With no model at all: a step's
+  `expect: "text"` must be on screen after it (read from the tree, up to 3 s) or the path stops
+  there; `optional: true` leaves a step out when its target is not on a screen that holds still;
+  the path's `dismiss: ["Not Now", "Later"]` names controls that are closed when they are in the
+  way of a step (each such tap is still held by the approval rules); `read: ["label"]` waits up to
+  3 s (or `wait_ms` up to 10,000 ms) and answers `label = value` from the last screen (by identifier,
+  label+value, combined label, adjacent cell/row value, or numeric display OCR). When any requested
+  field cannot be captured, the call reports `missing fields:` and returns the fresh screen state to
+  the model without guessing or repeating sent steps. A run or path that ended on a confirmed read
+  reuses that tree for the final reply (skipping the settle pause and redundant tree read). A step
+  that would send input while Poki is in front stops the path, as a `do` sending it there is refused;
+  a step not read for itself asks the runner which app is in front first. A swipe in a path takes no
+  `in: n`.
+- **Intent.** Any action may carry `intent: "why"`; it is kept with the recorded step and is what a
+  fix is decided from.
+- **Fixes on the way, and fast decisions.** Where a step would stop, a run first applies what the skill
+  remembers from an earlier fix (a control that closed what was in the way, another form of the
+  target), with no model. Past that, when the owner has picked a decision model (there is no other
+  switch, and `CoreConfig.decider` is nil until then), the model is asked. It is picked in one of
+  two places on Settings › Models: under a model account (the account › Decisions: any account the
+  chat runs on, asked through `PromptDecider`, and for an OpenAI API key also Luna on OpenAI's
+  Decisions API, `POST /v1/decisions`), or under Local Models (Apple Intelligence, through
+  `PromptDecider`, which asks in one prompt, reads the JSON in the answer strictly, and sends
+  nothing out; or a model the owner downloads to the iPhone, run with MLX, also through
+  `PromptDecider` with 15 s of its own time: it needs an iPhone with 6 GB of memory, its answer
+  belongs to the model revision picked when it was asked and is dropped after a switch or a
+  removal, and a decision that runs out of time stops the model so the next one does not wait
+  behind it). An account's request goes from the phone straight to its provider. PokiCore also
+  speaks the System One format of TypeSafe's Jev and Cloudflare's Clef (`DeciderSettings`), which
+  the app does not offer for now. The request holds the goal, the step
+  wanted, and the screen's elements as text, with no picture and nothing from a secure field. The
+  options are built from the screen (the target under another name, close what is in the way, scroll,
+  wait, stop), so the answer is always one of them. It is acted on only at `DeciderPolicy`'s
+  confidence 0.6 and margin 0.15, at most twice a step and five times a run; a tap it leads to that
+  would need approval stops the run instead. A step whose target is missing asks once the screen
+  has held still for 0.7 s, in place of waiting its whole time; a screen still changing keeps the
+  step's whole time. A fix that led to a finished run is saved in the skill, on the step it
+  belongs to (`also`: other forms the target took, `clears`: what was closed before it), and nowhere
+  else: nothing is written to the per-app memory. The answer names each fix, how long the decision
+  took and how sure it was. A decision that fails is reported by one of Poki's own sentences ("no
+  answer in time", "the provider answered 500", "the request did not go through"): what a provider
+  or the system said in its own words stays in `DeciderError.detail` and never reaches a run's
+  answer or the saved run log. Two more uses, only with a
+  decider: a path target given as `{find: "what it is"}` is chosen from the screen (refused before
+  anything is sent when there is no decider), and a step's `check: "what should be true"` is one
+  yes or no after the step, where a clear no stops the run and an unsure answer is reported.
+- **Apps by name, and the session's app** (`CoreConfig.appNames`, on by default; a switch in the
+  app's Testing Options). `{launch: "Clock"}` first matches an installed bundle ID exactly, then
+  looks up an installed app by name through `CoreConfig.resolveInstalledApp`. This works for names
+  with dots, too. If a string does not match an installed app, the whole batch or path is refused
+  before it sends any action. `{launch: {name: "Clock"}}` uses `CoreConfig.resolveApp`, and
+  `{launch: {bundle: "com.apple.mobiletimer"}}` passes the ID to the runner as given.
+  `do {app: "Clock", actions: […]}` uses the same installed-app lookup and names the app once
+  for the session: it is brought to the front first when it is not there already (the latest read
+  says so, checked with the runner when that read is over 10 s old), and later calls in
+  the same session need not name it. The handle outlives every change of screen; an answer says so
+  when another app is in front, and nothing is switched on its own. `app: false`, `finish` or a new
+  task lets go of it, which closes nothing. With Apps by Name off, a `do` that names an app is
+  refused with nothing sent rather than sent to whatever app is in front.
+- **Reading when the screen settles** (`CoreConfig.quickRead`, on by default; a switch in Testing
+  Options). After a button, a swipe or a pinch (pauses of 0.6 s and up) the read comes as soon as
+  the tree has changed from what it was before the action, lists something, and two reads in a row
+  agree, bounded by the old fixed pause (each read gets only the time left, so a slow tree never
+  makes the pause longer); the answer says "read after N ms" and reuses the confirmed settled tree
+  with a screenshot captured after input completed rather than reading the tree a third time. After
+  `scroll_to` finds its target following one or more swipes, or after `launch`, reading starts
+  immediately without the fixed settle pause, prepares a post-input screenshot bound to the current
+  action generation and earliest allowed timestamp, and delivers only once the target app, visible
+  layout, and pixels settle (ignoring scroll-bar churn and waiting past coasting or launch
+  transition frames). If a capture channel without frame timestamps only returns a delayed
+  pre-action image after the screen moved or switched apps, Poki rejects it, clears the cached
+  pre-action screenshot, and omits the picture so subsequent coordinate taps require a fresh `look`.
+  After a single local number-key tap (`Button` or `Key`) on an identified numeric display (a
+  labeled `StaticText`/`Other`/`TextField`, or an unlabeled display `Other` above a numeric keypad
+  verified via Vision OCR), reading starts immediately and reuses a verified screenshot once a
+  second tree confirms the app, layout, and value (retaking the screenshot if the confirming tree
+  arrives more than 0.6 s after the picture). If nothing
+  changes through the 0.8 s late-update window or the tap stays unconfirmed on the same display,
+  observation stops, reports `touch effect: unconfirmed`, and omits the screenshot rather than
+  returning an unconfirmed or cached pre-tap image, so the caller rechecks with `look` without
+  repeating the tap. Other taps keep the fixed 0.45 s pause, and turning `quickRead` off restores
+  the fixed pause for number-key taps, `scroll_to`, `launch`, and long-pause actions too.
+- **The owner's locks, apps and Recent Updates** (the app's Memory page). A note may name the app it
+  is about (`app`) and the conversation of Poki's own chat it was heard in (`heard: {session, app}`).
+  The owner locks a note or a skill: no agent forgets, edits, renames or saves over a locked one
+  (the answer says so), a newer import does not replace it, and the 50-note and 200-skill caps drop
+  the oldest unlocked items instead. An agent's import brings nothing locked and nothing marked as the
+  owner's, and a client named `owner`, `import`, `restore` or `Dream` is still an agent (its changes show
+  as "an MCP client"). Every addition, change and forget is logged (`changes`, the latest
+  100) and can be undone; a forgotten item stays in its entry so undo puts it back with the same id
+  and date. The log stays on the phone: `export` and the backup copy leave it out. These fields came
+  after the first release and are all optional, so an older file opens with everything in it; a file
+  that cannot be read at all is copied aside (`agent-memory.unreadable-<time>.json`), not written over.
 - **Moving and backing up**: `export` answers the whole memory as JSON (schema
-  `poki.agent-backup/1`); `import {data}` merges one in (newer wins). The app keeps a copy at
+  `poki.agent-backup/2`; `import` still reads `/1` files, whose `routines` list becomes the skills); `import {data}` merges one in (newer wins). The app keeps a copy at
   `Documents/AgentBackup/poki-agent-backup.json`, which Poki Setup copies off and puts back; a copy put
   back is merged in at launch. Maintainers get `debugBundle()` (schema `poki.agent-debug/1`, with the
   run log) from Settings › Advanced.
@@ -541,9 +695,13 @@ on the phone; the next first `look` of a task in that app names the saved routin
   "; an alert is over the list ("Just a moment": Not now): answer it first".
 - **No picture at all: the read before's stands in, marked stale.** When neither the runner nor the
   host gives a picture (a restart under load), the answer carries the picture of the read before
-  with "the screenshot is the one of the read before, 14 s old (no newer one came)". The host's
-  own path gets up to 15 s of the call's remaining time, and starts beside the runner's screenshot
-  when the runner is already busy at the read's start, so the two are not in series.
+  with "the screenshot is the one of the read before, 14 s old (no newer one came)". Exception: with
+  `CoreConfig.quickRead` on, after an unconfirmed local number-key tap or after a `scroll_to`,
+  `launch`, or settled long-pause action where only a delayed pre-action image arrives, Poki clears
+  the cached screenshot and returns no image instead of substituting an unconfirmed or pre-action
+  picture, so the caller rechecks with `look` before tapping coordinates or repeating input. The host's own path gets up to 15 s of the
+  call's remaining time, and starts beside the runner's screenshot when the runner is already busy
+  at the read's start, so the two are not in series.
 - **A launch under a system alert names the alert.** When the read after a launch shows the Home
   screen with an alert (a permission prompt), the answer ends with "a system alert is in front
   (""Photos" Would Like to Send You Notifications": Don't Allow, Allow); the launched app is behind
@@ -779,13 +937,13 @@ PR #11 for HID input; this is its counterpart for the phone's own XCTest path.
 | Tapping an element whose label starts with a payment word, or is a short label (four words or fewer) holding one (Pay, Buy, Purchase, Subscribe, Transfer, Send money, 支付, 付款, 购买, 转账, …); a name inside a longer text is not an action (`Contact photo for Best Buy`) | approval |
 | Deleting (Delete, Remove, Erase, Reset, 删除, 移除, 抹掉, …) | approval |
 | Sending a message or mail (Send, 发送 in Messages, Mail, WeChat, WhatsApp, Telegram, …) | approval |
-| Apps on a list (banking, wallets; by bundle id) | approval for every tap, long press, typing, key, drag, pinch and `back`, and for running a routine there; waiting, handing the screen to the owner, swipes, `scroll_to`, the hardware buttons, Home and launches go without asking |
+| Apps on a list (banking, wallets; by bundle id) | approval for every tap, long press, typing, key, drag, pinch and `back`, and for running a skill there; waiting, handing the screen to the owner, swipes, `scroll_to`, the hardware buttons, Home and launches go without asking |
 | Any tap in Phone or FaceTime, also on a point with nothing readable under it | approval |
 | Return in a messaging app, as a key or a newline in typed text (WeChat, WhatsApp and Telegram send on it), except in a search field (the one tapped, or typed into by its number, in that `do` before any action in it may have changed the screen) | approval |
 
-The app each action lands in is followed through the `launch`, Home and `run` actions before it in the same `do`, as for the Poki check, and the actions after one of them are checked against that app. After a `launch` or `run` its screen has not been read, so any tap there asks (a tap on the home screen after Home does not). After a tap, key, swipe or drag in the same `do` the screen may have changed: a press at a point (a tap, long press, drag or pinch given as [x, y]) is sent back for a fresh read, and in a messaging app any tap asks. Every other press after such an action, or after a `launch`, Home or `run` (a numbered tap, typing into a numbered field, `back`, a swipe or `scroll_to`), is judged again just before it goes, on a fresh read of what lies where it touches: the read comes no sooner after the action that changed the screen than the pause the final read waits after it (a short wait between them does not shorten it), and it is taken once two reads in a row agree, or after 2 s on a screen that never holds still: one that needs approval there is not sent, nor anything after it, and the answer says to send it again in a new `do`. A press the owner approved goes on while it is still the step they approved. A routine run checks each step it sends by the same rules, on the screen read just before the step (for a step on an element, the read that found it), and stops there so the agent sends that step as an ordinary `do` and the owner is asked. An unanswered request ends by itself when its 120 s are up (`approvalEnded` with no answer), whether or not another call comes.
+The app each action lands in is followed through the `launch`, Home and `run` actions before it in the same `do`, as for the Poki check, and the actions after one of them are checked against that app. After a `launch` or `run` its screen has not been read, so any tap there asks (a tap on the home screen after Home does not). After a tap, key, swipe or drag in the same `do` the screen may have changed: a press at a point (a tap, long press, drag or pinch given as [x, y]) is sent back for a fresh read, and in a messaging app any tap asks. Every other press after such an action, or after a `launch`, Home or `run` (a numbered tap, typing into a numbered field, `back`, a swipe or `scroll_to`), is judged again just before it goes, on a fresh read of what lies where it touches: the read comes no sooner after the action that changed the screen than the pause the final read waits after it (a short wait between them does not shorten it), and it is taken once two reads in a row agree, or after 2 s on a screen that never holds still: one that needs approval there is not sent, nor anything after it, and the answer says to send it again in a new `do`. A press the owner approved goes on while it is still the step they approved. A skill run checks each step it sends by the same rules, on the screen read just before the step (for a step on an element, the read that found it), and stops there so the agent sends that step as an ordinary `do` and the owner is asked. An unanswered request ends by itself when its 120 s are up (`approvalEnded` with no answer), whether or not another call comes.
 
-The app turns these rules on unless the owner switched off Agents › Safety › Approvals › Ask Me (on by default; before this, alpha builds had it off). Approvals and the Activity Log sit together in the Agents page's Safety section. Approvals has a selector and a four-stop slider. Ask Me: With Message Reply (the step is refused, the agent asks in the chat, and the owner's yes there or in the notification's reply field lets the next try through), With Confirmation (Allow / Don't Allow on the Live Activity, a notification or the chat), or Never. Sensitivity (the slider, from asks least to asks most): Permissive, Balanced and Strict let the chat model approve steps in Poki's own chat and live call that fit what the owner asked for (auto-approval), and only the rest reach the owner; Ask for Everything approves nothing automatically. An owner who never chose gets With Confirmation at Ask for Everything, as 0.3.1 (752) asked for every step; one who had turned Ask Me off in 752 gets Never, and one who had turned the Auto-Classifier on gets With Message Reply at their sensitivity (Balanced if they never moved it). A choice kept by 0.3.0 or by the test build after 752 (`approvals.mode`, which 752 ignored) counts only where it asks more than that: such an owner gets the stricter of the two, and a choice that cannot be read gets With Confirmation at Ask for Everything. An outside agent's step is always a confirmation. One answer from the owner covers the sensitive steps that follow within 45 s in the same app. Every decision is on a card in the chat and in the Activity Log, which keeps its latest 5,000 entries and filters by approvals, failures and agent.
+The app turns these rules on unless the owner has Agents › Safety › Approvals on Never, which is what a phone that saved no approval setting reads as (a new install, from 0.4.3; before that Ask Me was on by default, and alpha builds had it off). Approvals and the Activity Log sit together in the Agents page's Safety section. Approvals has a selector and a four-stop slider. Ask Me: With Message Reply (the step is refused, the agent asks in the chat, and the owner's yes there or in the notification's reply field lets the next try through), With Confirmation (Allow / Don't Allow on the Live Activity, a notification or the chat), or Never. Sensitivity (the slider, from asks least to asks most): Permissive, Balanced and Strict let the chat model approve steps in Poki's own chat and live call that fit what the owner asked for (auto-approval), and only the rest reach the owner; Ask for Everything approves nothing automatically. An owner who never chose, with none of the approval keys saved, gets Never (new in 0.4.3; before that With Confirmation at Ask for Everything, as 0.3.1 (752) asked for every step), and an owner who saved any one of them is read as before. One who had turned Ask Me off in 752 gets Never, and one who had turned the Auto-Classifier on gets With Message Reply at their sensitivity (Balanced if they never moved it). A choice kept by 0.3.0 or by the test build after 752 (`approvals.mode`, which 752 ignored) counts only where it asks more than that: such an owner gets the stricter of the two, and a choice that cannot be read gets With Confirmation at Ask for Everything. A card for a step that Never does not reach (a message, a call, a password) has Don't ask again, which allows that step and turns approvals off: a hold in the chat, Face ID or the passcode on the Live Activity and the notification. Payments, deletions and Wallet cards do not have it. An outside agent's step is always a confirmation. One answer from the owner covers the sensitive steps that follow within 45 s in the same app. Every decision is on a card in the chat and in the Activity Log, which keeps its latest 5,000 entries and filters by approvals, failures and agent.
 
 When an action matches, the plain actions before it in that `do` are sent first (seen on the phone:
 a last selection tap held back with the Delete after it meant the Delete, once approved, would have

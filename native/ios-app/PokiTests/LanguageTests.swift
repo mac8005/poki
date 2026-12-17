@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 import UserNotifications
 @testable import Poki
@@ -5,17 +7,18 @@ import UserNotifications
 @MainActor
 final class LanguageTests: XCTestCase {
     private var preference = "system"
-    private var defaults: [String: Any] = [:]
-    private let routingKeys = ["chat.provider", "chat.customURL", "chat.customModel"]
+    private var routingSnapshot: DefaultsSnapshot?
+    private let routingKeys = ["chat.provider", "chat.customURL", "chat.customModel", "custom.providers", "chat.customProvider", "chat.model.custom"]
 
     override func setUp() async throws {
         preference = AppLocalization.shared.preference
-        for key in routingKeys { defaults[key] = UserDefaults.standard.object(forKey: key) }
+        routingSnapshot = DefaultsSnapshot(keys: routingKeys)
     }
 
     override func tearDown() async throws {
         AppLocalization.shared.preference = preference
-        for key in routingKeys { UserDefaults.standard.set(defaults[key], forKey: key) }
+        routingSnapshot?.restore()
+        routingSnapshot = nil
     }
 
     func testEachDeclaredLanguageIsOfferedExactlyOnce() throws {
@@ -50,8 +53,8 @@ final class LanguageTests: XCTestCase {
             XCTAssertEqual(StatusWord.ready.text, ready)
             XCTAssertEqual(AppLocalization.bundle.localizedString(forKey: "General", value: nil, table: nil), general)
             XCTAssertEqual(AppLanguage.current, appLanguage)
-            XCTAssertEqual(Prominent.usesGeist, language == "en")
-            XCTAssertEqual(ActivityTheme.usesGeist, language == "en")
+            XCTAssertTrue(Typeface.usesAllo)
+            XCTAssertEqual(ActivityTheme.usesAllo, language == "en")
             XCTAssertEqual(UserDefaults.standard.string(forKey: AppLocalization.key), language)
             XCTAssertEqual(SharedContainer.defaults.string(forKey: "effectiveUILanguage"), language)
             XCTAssertEqual(AppLocalization.locale.region, Locale.current.region)
@@ -94,6 +97,56 @@ final class LanguageTests: XCTestCase {
         store.refresh(sessions: [], routines: [])
         XCTAssertNotEqual(store.shortcuts.map(\.text), english)
         XCTAssertTrue(store.shortcuts.contains { $0.text == "发消息" })
+    }
+
+    func testComposerNavigationTitlesFollowPokiLanguageInRetainedStacks() async throws {
+        let app = TestAppFactory.makeApp()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let cases: [(AnyView, String, String, String)] = [
+            (AnyView(NavigationStack(path: .constant([true])) {
+                Text("Settings")
+                    .navigationDestination(for: Bool.self) { _ in ComposerSettingsView() }
+            }), "Input Field", "输入框", "輸入框"),
+            (AnyView(ComposerTaskSettings(kind: .model, previewSelection: .constant(nil),
+                                         openModelSetup: {})), "Model", "模型", "模型"),
+        ]
+
+        for (screen, english, simplified, traditional) in cases {
+            AppLocalization.shared.preference = "zh-Hans"
+            let window = UIWindow(windowScene: scene)
+            // Keep the host locale English to exercise a language mismatch at the navigation bridge.
+            let host = UIHostingController(rootView: screen.environment(app).environment(\.locale, Locale(identifier: "en")))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                previousWindow?.makeKey()
+            }
+
+            await assertNavigationTitle(simplified, in: window, screen: english)
+            AppLocalization.shared.preference = "zh-Hant"
+            await assertNavigationTitle(traditional, in: window, screen: english)
+            AppLocalization.shared.preference = "en"
+            await assertNavigationTitle(english, in: window, screen: english)
+            XCTAssertTrue(window.rootViewController === host)
+        }
+    }
+
+    private func assertNavigationTitle(_ expected: String, in window: UIWindow, screen: String,
+                                       file: StaticString = #filePath, line: UInt = #line) async {
+        func navigationTitle(in view: UIView) -> String? {
+            if let bar = view as? UINavigationBar { return bar.topItem?.title }
+            return view.subviews.lazy.compactMap { navigationTitle(in: $0) }.first
+        }
+
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            window.layoutIfNeeded()
+            if navigationTitle(in: window) == expected { return }
+            try? await Task.sleep(for: .milliseconds(25))
+        } while Date() < deadline
+        XCTAssertEqual(navigationTitle(in: window), expected, screen, file: file, line: line)
     }
 
     func testLanguageSurvivesSettingsVaultRestoration() throws {
@@ -139,12 +192,11 @@ final class LanguageTests: XCTestCase {
         var expected = before
         expected.uiLanguage = "zh-Hant"
         XCTAssertEqual(activity.state, expected)
-        let encoded = try JSONEncoder().encode(before)
-        XCTAssertEqual(try JSONDecoder().decode(PokiState.self, from: encoded), before)
+        XCTAssertEqual(try TestJSON.roundTrip(before), before)
     }
 
     func testUntouchedIntroductionUpdatesWithoutReplacingEntriesOrSession() {
-        let app = AppModel(launcher: FakeLauncher(), pairer: FakePairing())
+        let app = TestAppFactory.makeApp()
         let chat = ChatModel(app: app)
         AppLocalization.shared.preference = "en"
         chat.newConversation()
@@ -164,7 +216,7 @@ final class LanguageTests: XCTestCase {
         ModelKeys.customURL = "http://127.0.0.1:\(server.port)/v1"
         ModelKeys.customModel = "fake-model"
         ModelKeys.selectedProvider = .custom
-        let app = AppModel(launcher: FakeLauncher(), pairer: FakePairing())
+        let app = TestAppFactory.makeApp()
         app.inProcessReadyForProbe()
         let chat = ChatModel(app: app, kind: .handoff, requester: "Test agent")
         let identity = chat.sessionID
@@ -188,5 +240,35 @@ final class LanguageTests: XCTestCase {
         AppLocalization.shared.preference = "en"
         chat.languageChanged()
         XCTAssertEqual(chat.entries, completed)
+    }
+
+    func testDiskImageDownloadFailureMessageFollowsTheSelectedLanguage() async throws {
+        let directory = AppFiles.ddiDirectory
+        let support = AppFiles.support
+        let manager = FileManager.default
+        let backup = directory.appendingPathExtension("language-test-backup")
+        let existed = manager.fileExists(atPath: directory.path)
+        if existed { try manager.moveItem(at: directory, to: backup) }
+        try? manager.removeItem(at: support.appendingPathComponent("ddi.partial"))
+        let originalPermissions = (try? manager.attributesOfItem(atPath: support.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0o755
+        defer {
+            try? manager.setAttributes([.posixPermissions: originalPermissions], ofItemAtPath: support.path)
+            try? manager.removeItem(at: directory)
+            if existed { try? manager.moveItem(at: backup, to: directory) }
+        }
+        // Deny creating `ddi.partial` under Application Support/Poki so `download()` fails offline.
+        try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: support.path)
+
+        let expected: [(String, String)] = [
+            ("zh-Hans", "下载开发者磁盘映像失败。请确认网络能访问 GitHub（开启代理或全局 VPN），然后点重新下载；也可以用电脑上的 Poki Setup 写入。"),
+            ("en", "Failed to download the developer disk image. Make sure your network can reach GitHub (turn on a proxy or a global VPN), then tap Download Again. You can also write it from Poki Setup on your computer."),
+            ("zh-Hant", "下載開發者磁碟映像失敗。請確認網路能存取 GitHub（開啟代理或全域 VPN），然後點一下重新下載；也可以用電腦上的 Poki Setup 寫入。"),
+        ]
+        for (language, text) in expected {
+            AppLocalization.shared.preference = language
+            let store = DiskImageStore(verifySynchronously: true)
+            await store.download()
+            XCTAssertEqual(store.state, .failed(text), language)
+        }
     }
 }

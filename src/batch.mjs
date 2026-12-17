@@ -55,6 +55,7 @@ export async function runBatch(ctx, args) {
   const blocks = [];
   let stopReason, failed = false, ran = 0, failure, unchanged;
   ctx.inBatch = true;
+  ctx.beginInputGroup?.();
   try {
     for (const [index, command] of commands.entries()) {
       const started = performance.now();
@@ -85,16 +86,23 @@ export async function runBatch(ctx, args) {
       if (stopReason) break;
       if (changesDevice.has(command.tool)) ctx.resolved = undefined;
     }
-  } finally { ctx.inBatch = false; ctx.batchStep = undefined; }
+  } finally { ctx.inBatch = false; ctx.batchStep = undefined; await ctx.endInputGroup?.(); }
   const summary = unverified ? { verified: false } : {};
   // Reading a simulator that a step just shut down would boot it again.
   const last = commands.slice(0, ran).findLast(command => !offDevice.has(command.tool));
   if (last && last.tool !== 'shut_down_simulator') {
     // dispatch restores both when this batch ends.
     if (last.arguments?.device) { ctx.requested = last.arguments.device; ctx.resolved = undefined; }
-    const { screen, stop_reason } = await phase('batch_readback', () => ctx.readback(undefined, { once: unverified }));
-    stopReason ??= stop_reason;
-    summary.screen = screen;
+    try {
+      const { screen, stop_reason } = await phase('batch_readback', () => ctx.readback(undefined, { once: unverified }));
+      stopReason ??= stop_reason;
+      summary.screen = screen;
+    } catch (error) {
+      // Dispatch may have completed one or more inputs before the final observation failed.
+      // Do not discard their receipts, or invite the caller to repeat an already sent action.
+      stopReason ??= stopped(error) ? stoppingReason(error) : 'readback_failed';
+      summary.readback_error = error?.message ?? String(error);
+    }
   }
   if (stopReason) {
     if (failure) {
@@ -111,6 +119,9 @@ export async function runBatch(ctx, args) {
     }
     else if (unchanged) Object.assign(summary, { unchanged_step: unchanged, remaining_steps: commands.slice(ran), next: advice(stopReason, ran) });
     else Object.assign(summary, { remaining_steps: commands.slice(ran), next: advice(stopReason, ran + 1) });
+  }
+  if (summary.readback_error && stopReason) {
+    summary.next = `${summary.next ?? ''} The final screen read also failed; inspect the current screen before retrying or continuing.`.trim();
   }
   return { ...(failed || stopReason ? { isError: true } : {}), content: [...blocks, receipt({ completed_steps: ran, stop_reason: stopReason ?? null, ...summary })] };
 }

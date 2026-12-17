@@ -38,15 +38,45 @@ struct PictureSketch: Equatable {
         return change.share > 0.01
     }
 
+    func differs(from other: PictureSketch, inside frame: Rect, on screen: ScreenSize) -> Bool? {
+        guard cells.count == Self.columns * Self.rows, other.cells.count == cells.count else { return nil }
+        var sawCell = false
+        for (index, (a, b)) in zip(cells, other.cells).enumerated() {
+            let x = (Double(index % Self.columns) + 0.5) * screen.width / Double(Self.columns)
+            let y = (Double(index / Self.columns) + 0.5) * screen.height / Double(Self.rows)
+            guard frame.contains((x, y)) else { continue }
+            sawCell = true
+            if abs(Int(a) - Int(b)) > 12 { return true }
+        }
+        return sawCell ? false : nil
+    }
+
+    #if canImport(CoreGraphics) && canImport(ImageIO)
+    init?(cgImage: CGImage) {
+        guard let context = CGContext(data: nil, width: Self.columns, height: Self.rows, bitsPerComponent: 8, bytesPerRow: Self.columns, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+            return nil
+        }
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: Self.columns, height: Self.rows))
+        guard let data = context.data else { return nil }
+        cells = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: Self.columns * Self.rows))
+        hash = nil
+    }
+    #endif
+
     init(png: Data) {
         #if canImport(CoreGraphics) && canImport(ImageIO)
-        if let source = CGImageSourceCreateWithData(png as CFData, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-           let context = CGContext(data: nil, width: Self.columns, height: Self.rows, bitsPerComponent: 8, bytesPerRow: Self.columns, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) {
-            context.interpolationQuality = .medium
-            context.draw(image, in: CGRect(x: 0, y: 0, width: Self.columns, height: Self.rows))
-            if let data = context.data {
-                cells = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: Self.columns * Self.rows))
-                hash = nil
+        if png.count >= 16,
+           let source = CGImageSourceCreateWithData(png as CFData, nil),
+           CGImageSourceGetCount(source) > 0 {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: 128,
+            ]
+            let image = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+            if let image, let sketched = PictureSketch(cgImage: image) {
+                self = sketched
                 return
             }
         }

@@ -13,6 +13,7 @@ final class FakeWDA: HTTPTransport, @unchecked Sendable {
 
     let usesDynamicScreenSize: Bool
     let supportsPaneSelection: Bool
+    var reportsLockBeforeSession = false
 
     init(dynamicSize: Bool = false, paneSelection: Bool = false) {
         usesDynamicScreenSize = dynamicSize
@@ -140,15 +141,34 @@ struct Node {
 final class FakeHost: CoreHost, @unchecked Sendable {
     let state = LockedBox<RunnerState>(.running)
     let restarts = LockedBox(0)
+    let readRunnerState = LockedBox<(@Sendable () -> RunnerState)?>(nil)
     let texts = LockedBox<[RecognizedText]?>(nil)
     let widths = LockedBox<[Int]>([])
     let warmUps = LockedBox(0)
+    let finishedExternalTasks = LockedBox<[String]>([])
+    let unlock = LockedBox<(@Sendable (Double) -> AutoUnlockOutcome)?>(nil)
+    let waitForUnlock = LockedBox<(@Sendable () async -> AutoUnlockOutcome)?>(nil)
+    let onRunnerState = LockedBox<(@Sendable () -> Void)?>(nil)
+    func unlockForLocalTask(timeout: Double) async -> AutoUnlockOutcome {
+        if let wait = waitForUnlock.value { return await wait() }
+        return unlock.value?(timeout) ?? .skipped
+    }
     func warmUp() { warmUps.update { $0 += 1 } }
+    let externalTaskLifecycle = LockedBox<[String]>([])
+    func externalTaskReturning(session: String) async { externalTaskLifecycle.update { $0.append("returning \(session)") } }
+    func externalTaskFinished(session: String) async {
+        externalTaskLifecycle.update { $0.append("finished \(session)") }
+        finishedExternalTasks.update { $0.append(session) }
+    }
     func recognizeText(inPNG png: Data) async -> [RecognizedText]? { texts.value }
     func signingKey() throws -> RelayKey { FakeKey() }
     func accessHashes() -> [String] { ["abc123"] }
     func jpeg(fromPNG png: Data, width: Int, quality: Double) throws -> Data { widths.update { $0.append(width) }; return Data("jpeg:\(png.count)".utf8) }
-    func runnerState() -> RunnerState { state.value }
+    var currentRunner: RunnerState { readRunnerState.value?() ?? state.value }
+    func runnerState() -> RunnerState {
+        onRunnerState.value?()
+        return state.value
+    }
     func restartRunner() { restarts.update { $0 += 1 } }
     let ownScreenshot = LockedBox<Data?>(nil)
     func screenshotWithoutRunner() async -> Data? { ownScreenshot.value }
@@ -216,10 +236,17 @@ func eventually(_ seconds: Double = 2, _ condition: () -> Bool) async -> Bool {
 
 let testRelay = RelayAddress("https://relay.example.com")!
 
+private let fixtureBundleIDs: Set<String> = [
+    "com.apple.Preferences", "com.apple.MobileSMS", "com.apple.Passbook", "com.apple.mobilephone",
+    "com.apple.mobilenotes", "com.apple.mobileslideshow", "com.apple.mobilemail", "com.apple.weather",
+    "com.tencent.xin", "com.xingin.discover", "com.example.shop", "com.example.other", "nz.zheha.poki",
+]
+
 func makeCore(_ wda: FakeWDA = FakeWDA(), host: FakeHost = FakeHost(), configure: (inout CoreConfig) -> Void = { _ in }) -> (PokiCore, FakeWDA, FakeHost) {
     // The fake speaks JSON. Touches go unshaped (the legacy endpoints, exact points and times) so the
     // tests can assert on them; HumanizeTests turn shaping on.
     var config = CoreConfig(approvalWait: 0.3, toolDeadline: 6, actionCap: 3, readTimeout: 1, busyWait: 0.2, treeFormat: "json", humanize: false)
+    config.resolveInstalledApp = { fixtureBundleIDs.contains($0) ? $0 : nil }
     configure(&config)
     return (PokiCore(config: config, host: host, transport: wda), wda, host)
 }

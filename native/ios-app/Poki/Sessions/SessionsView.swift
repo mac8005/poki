@@ -25,8 +25,9 @@ struct SessionsView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .title) private var headerIcon = 32.0
     var controlSize = CompactControlMetrics()
+    var sessionStore: SessionStore = .shared
 
-    private var store: SessionStore { SessionStore.shared }
+    private var store: SessionStore { sessionStore }
     private var sampleHome: String? { UserDefaults.standard.string(forKey: "pokiHome") }
 
     var body: some View {
@@ -98,7 +99,7 @@ struct SessionsView: View {
                         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .frame(width: controlSize.side, height: controlSize.side)
                 }
-                .font(.body.weight(.semibold))
+                .font(.allo(.body, .semibold))
                 .foregroundStyle(.white)
                 .contentShape(.capsule)
             }
@@ -125,7 +126,7 @@ struct SessionsView: View {
     }
 
     private func heading(_ day: Day) -> some View {
-        Text(day.title).font(.footnote.weight(.medium)).foregroundStyle(Tint.sidebarHeading)
+        Text(day.title).font(.allo(.footnote, .medium)).foregroundStyle(Tint.sidebarHeading)
             .padding(.horizontal, 16).padding(.top, 18).padding(.bottom, 6)
             .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
             .listRowSeparator(.hidden)
@@ -173,7 +174,7 @@ struct SessionsView: View {
                 if needs { Circle().fill(Tint.amber).frame(width: 8, height: 8).accessibilityHidden(true) }
                 else if let trouble {
                     Image(systemName: trouble == .failed ? "exclamationmark.circle.fill" : "pause.circle.fill")
-                        .font(.subheadline).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .font(.allo(.subheadline)).dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                         .foregroundStyle(trouble == .failed ? Tint.red : Color.secondary)
                         .accessibilityHidden(true)
                 }
@@ -189,7 +190,13 @@ struct SessionsView: View {
         .accessibilityElement(children: .combine)
         // The icon says which app the conversation worked in; VoiceOver says its name, as the iPhone names it.
         .accessibilityValue(Text(verbatim: [AppName.display(app), needs ? AppLocalization.text(LocalizedStringResource("Needs your attention")) : nil,
-                                                         trouble.map { $0 == .failed ? AppLocalization.text(LocalizedStringResource("Failed")) : AppLocalization.text(LocalizedStringResource("Stopped")) }]
+                                                         trouble.map {
+                                                             switch $0 {
+                                                             case .failed: AppLocalization.text(LocalizedStringResource("Failed"))
+                                                             case .interrupted: AppLocalization.text(LocalizedStringResource("Task interrupted"))
+                                                             default: AppLocalization.text(LocalizedStringResource("Stopped"))
+                                                             }
+                                                         }]
             .compactMap { $0 }.joined(separator: ", ")))
         // In the drawer a sideways drag closes it, so Rename, Archive and Delete are only in the menu there.
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -245,10 +252,22 @@ struct SessionsView: View {
     /// The conversations by day, each day keeping the store's order.
     private var grouped: [(day: Day, sessions: [SavedSession])] {
         let all = shown
-        return Day.allCases.compactMap { day in
-            let sessions = all.filter { Day.of($0) == day }
-            return sessions.isEmpty ? nil : (day, sessions)
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        let yesterdayStart = calendar.date(byAdding: .day, value: -1, to: todayStart) ?? todayStart
+        var today: [SavedSession] = []
+        var yesterday: [SavedSession] = []
+        var earlier: [SavedSession] = []
+        for session in all {
+            if session.live || session.updated >= todayStart {
+                today.append(session)
+            } else if session.updated >= yesterdayStart {
+                yesterday.append(session)
+            } else {
+                earlier.append(session)
+            }
         }
+        return [(.today, today), (.yesterday, yesterday), (.earlier, earlier)].compactMap { $0.1.isEmpty ? nil : $0 }
     }
 
     /// Held by a step that waits for the owner: its own last plan says so, or it is the conversation
@@ -361,7 +380,8 @@ extension SavedSession {
             case .plan(let steps): return steps.contains { $0.state == .waiting }
             case .note(.waiting): return true
             case .note(.approval(let note)): return note.state == .asking && !note.byModel
-            case .you, .request: return false
+            case .question(let question): return question.state == .asking
+            case .you, .request, .answer: return false
             default: continue
             }
         }
@@ -392,8 +412,14 @@ struct ConversationTitle: View {
         let app = app ?? session.app
         HStack(spacing: 12) {
             if let app, AppIconStore.shared.icon(app, dark: scheme == .dark) != nil { AppIconView(app: app, size: min(34, iconSize)) }
-            Text(verbatim: session.name).font(.system(size: nameSize)).foregroundStyle(Color(.label))
+            Text(verbatim: session.name).font(.allo(size: nameSize)).foregroundStyle(Color(.label))
                 .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            // A session from a computer with Poki MCP (the owner, Nov 21 2026): which computer it was.
+            if let computer = session.computer {
+                Image(systemName: "laptopcomputer")
+                    .font(.allo(.footnote, .medium)).foregroundStyle(Color(.secondaryLabel))
+                    .accessibilityLabel(Text(verbatim: String(format: AppLocalization.text("On %@"), computer.name)))
+            }
         }
         .task(id: app) { if let app { await AppIconStore.shared.load(app) } }
     }
@@ -481,19 +507,30 @@ struct SessionView: View {
     @Environment(AppModel.self) private var model
     var id: String
     var back: () -> Void
+    var searchJump: ConversationSearchJump? = nil
+    var onSearchJumpApplied: (UUID) -> Void = { _ in }
+    var sessionStore: SessionStore = .shared
+    /// Settings search/source previews may inspect another session but must never mutate it.
+    var readOnly = false
+    var revealedSearchEntryID: UUID? = nil
 
     @State private var renaming = false
     @State private var newName = ""
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let session = SessionStore.shared.session(id)
+        let session = sessionStore.session(id)
         let running = AskPoki.live(id)
         let sample = GuestSample.isOn && id == "sample-1"
         let live = sample || (running?.running ?? (session?.live ?? false))
         // The live task's card shows what Poki last saw of the screen, as in the chat.
         let shot: Image? = sample ? SampleShot.image(dark: scheme == .dark) : live ? model.lastShot.map { Image(uiImage: $0) } : nil
-        ChatTranscript(entries: sample ? GuestSample.entries : (running?.entries ?? session?.entries) ?? [],
+        let entries = sample ? GuestSample.entries : (running?.entries ?? session?.entries) ?? []
+        let visibleEntries = readOnly && session?.kind == .poki
+            ? ChatView.transcriptEntries(entries, revealed: searchJump?.entryID ?? revealedSearchEntryID)
+            : entries
+        ChatTranscript(entries: visibleEntries,
+                       jump: searchJump, onSearchJumpApplied: onSearchJumpApplied,
                        typing: running?.awaitingModel ?? false, canRetry: false, retry: {}, session: id,
                        live: live, waiting: live && !model.approvals.isEmpty, handedOver: live && model.handoffText != nil,
                        plan: sample ? GuestSample.plan : running?.planSteps, app: sample ? "TestFlight" : running.map(\.taskApp) ?? model.currentApp, shot: shot) { EmptyView() }
@@ -501,7 +538,7 @@ struct SessionView: View {
         // them and the bars keep their scroll-edge behaviour (as in the chat).
         .bottomBar {
             let asking = session?.live == true && (!model.approvals.isEmpty || model.handoffText != nil)
-            if asking || running != nil || sample {
+            if !readOnly && (asking || running != nil || sample) {
                 VStack(spacing: 8) {
                     if session?.live == true, let approval = model.approvals.first {
                         ApprovalAskCard(title: approval.question, expires: approval.expires,
@@ -512,7 +549,7 @@ struct SessionView: View {
                     if running != nil || sample {
                         // Said where Stop is, and only there: the words promise what the button does.
                         Text("A guest is borrowing Poki’s hands. You can tap Stop anytime.")
-                            .font(.footnote).foregroundStyle(Color(.secondaryLabel)).multilineTextAlignment(.center)
+                            .font(.allo(.footnote)).foregroundStyle(Color(.secondaryLabel)).multilineTextAlignment(.center)
                         Button("Stop Poki", systemImage: "stop.fill") { AskPoki.live(id)?.stop() }
                             .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(Tint.red)
                     }
@@ -528,19 +565,25 @@ struct SessionView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sessionSubtitle(caption(session))
         .toolbarTitleMenu {
-            Button("Rename", systemImage: "pencil") { newName = session?.name ?? ""; renaming = true }
+            if !readOnly {
+                Button("Rename", systemImage: "pencil") { newName = session?.name ?? ""; renaming = true }
+            }
         }
         .alert("Rename Session", isPresented: $renaming) {
             TextField("Name", text: $newName)
             Button("Cancel", role: .cancel) {}
-            Button("Save") { SessionStore.shared.rename(id, to: newName) }
+            Button("Save") { sessionStore.rename(id, to: newName) }
         }
     }
 
     private func caption(_ session: SavedSession?) -> String {
         guard let session else { return "" }
         switch session.kind {
-        case .agent: return AppLocalization.text(LocalizedStringResource("Over MCP, \(ChatTime.row(session.started))"))
+        case .agent:
+            if let computer = session.computer {
+                return AppLocalization.text(LocalizedStringResource("On \(computer.name), \(ChatTime.row(session.started))"))
+            }
+            return AppLocalization.text(LocalizedStringResource("Over MCP, \(ChatTime.row(session.started))"))
         case .handoff: return AppLocalization.text(LocalizedStringResource("Handed to Poki, \(ChatTime.row(session.started))"))
         case .voice: return AppLocalization.text(LocalizedStringResource("Voice, \(ChatTime.row(session.started))"))
         case .poki: return ""

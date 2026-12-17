@@ -21,6 +21,28 @@ final class DictationButtonMigrationTests: XCTestCase {
         UserDefaults().removePersistentDomain(forName: suite)
     }
 
+    @MainActor
+    func testLatePermissionDenialDoesNotChangeNewRequest() async {
+        let model = AppModel(launcher: FakeLauncher(), pairer: FakePairing())
+        let field = FieldDictation()
+        var first: CheckedContinuation<Bool, Never>?
+        var second: CheckedContinuation<Bool, Never>?
+        field.start(model, after: "old", allowed: { await withCheckedContinuation { first = $0 } })
+        for _ in 0..<100 where first == nil { await Task.yield() }
+        field.stop(model)
+        field.start(model, after: "new", allowed: { await withCheckedContinuation { second = $0 } })
+        for _ in 0..<100 where second == nil { await Task.yield() }
+        XCTAssertNotNil(first)
+        XCTAssertNotNil(second)
+        first?.resume(returning: false)
+        first = nil
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertNil(field.problem)
+        XCTAssertEqual(field.base, "new ")
+        field.stop(model)
+        second?.resume(returning: false)
+    }
+
     private func launch() { FieldDictation.keepButtonForUpgrade(defaults: defaults, sessionsFolder: folder) }
     private var written: Bool? { defaults.object(forKey: FieldDictation.buttonKey) as? Bool }
 
@@ -53,6 +75,27 @@ final class DictationButtonMigrationTests: XCTestCase {
         try Data("{}".utf8).write(to: folder.appendingPathComponent("old-1.json"))
         launch()
         defaults.set(false, forKey: FieldDictation.buttonKey)
+        launch()
+        XCTAssertEqual(written, false)
+    }
+
+    func testDisabledButtonSurvivesSettingsVaultRestoration() {
+        let button = FieldDictation.buttonKey
+        let settled = FieldDictation.buttonSettledKey
+        var backup: Data?
+
+        defaults.set(false, forKey: button)
+        defaults.set(true, forKey: settled)
+        defaults.set(Data([1]), forKey: "setup")
+        SettingsVault.save(defaults: defaults, read: { backup }, write: { backup = $0 })
+        defaults.removeObject(forKey: button)
+        defaults.removeObject(forKey: settled)
+        defaults.removeObject(forKey: "setup")
+
+        SettingsVault.restore(defaults: defaults, read: { backup })
+        XCTAssertEqual(defaults.object(forKey: settled) as? Bool, true)
+        XCTAssertEqual(defaults.data(forKey: "setup"), Data([1]))
+
         launch()
         XCTAssertEqual(written, false)
     }

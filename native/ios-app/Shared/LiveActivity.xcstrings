@@ -1,6 +1,22 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "Set location to Always, and keep Live Activities on." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将位置设为“始终”，并保持实时活动开启。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "將位置設為「永遠」，並保持即時動態開啟。"
+          }
+        }
+      }
+    },
     "%lld of %lld" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -269,19 +285,53 @@
         }
       }
     },
+    "Answer in Poki" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 Poki 里回答"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 Poki 裡回答"
+          }
+        }
+      }
+    },
+    "Answer?" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "回答？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "回答？"
+          }
+        }
+      }
+    },
     "Approval" : {
       "extractionState" : "manual",
       "localizations" : {
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "待批准"
+            "value" : "操作确认"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "待批准"
+            "value" : "操作確認"
           }
         }
       }
@@ -292,7 +342,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "等待批准"
+            "value" : "等待操作确认"
           }
         },
         "en" : {
@@ -304,7 +354,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "等待批准"
+            "value" : "等待操作確認"
           }
         }
       }
@@ -315,13 +365,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "后台保活"
+            "value" : "后台运行"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "背景保活"
+            "value" : "背景執行"
           }
         },
         "en" : {
@@ -1041,52 +1091,6 @@
         }
       }
     },
-    "Finished in %@" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Done in %@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已在“%@”完成"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已在「%@」完成"
-          }
-        }
-      }
-    },
-    "Finished in %@, took %@" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Done in %1$@, took %2$@"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已在“%1$@”完成，用时 %2$@"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "已在「%1$@」完成，用時 %2$@"
-          }
-        }
-      }
-    },
     "General › VPN & Device Management. Trust Poki Runner's developer." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -1168,7 +1172,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在設定精靈中重配"
+            "value" : "在配置中重配"
           }
         }
       }
@@ -1237,7 +1241,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "開代理或在設定精靈重配"
+            "value" : "開代理或在配置重配"
           }
         }
       }
@@ -1271,7 +1275,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "后台保活"
+            "value" : "后台运行"
           }
         },
         "en" : {
@@ -1283,7 +1287,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "背景保活"
+            "value" : "背景執行"
           }
         }
       }
@@ -1334,13 +1338,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "回环"
+            "value" : "本地连接"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "迴環"
+            "value" : "本機連線"
           }
         }
       }
@@ -1351,13 +1355,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "回环未开"
+            "value" : "本地连接未开"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "迴環未開"
+            "value" : "本機連線未開"
           }
         }
       }
@@ -1368,13 +1372,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "回环或配对"
+            "value" : "本地连接或配对"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "迴環或配對"
+            "value" : "本機連線或配對"
           }
         }
       }
@@ -1477,13 +1481,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要回环连接"
+            "value" : "需要本地连接"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "需要回環連線"
+            "value" : "需要本機連線"
           }
         }
       }
@@ -1522,25 +1526,25 @@
         }
       }
     },
-    "Open Pair with Poki there. The code shows up here." : {
+    "Open Privacy & Security, then Developer Mode and Pair with Poki." : {
       "extractionState" : "manual",
       "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "点“与 Poki 配对”看配对码"
-          }
-        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tap Pair with Poki there. Code appears here."
+            "value" : "Open Privacy & Security, then Developer Mode and Pair with Poki."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "打开“隐私与安全性”，再打开“开发者模式”和“与 Poki 配对”。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "點「與 Poki 配對」看配對碼"
+            "value" : "打開「隱私權與安全性」，接著開啟「開發者模式」和「與 Poki 配對」。"
           }
         }
       }
@@ -1609,7 +1613,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在設定精靈下載最新映像"
+            "value" : "在配置下載最新映像"
           }
         }
       }
@@ -1643,13 +1647,13 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在建立隧道"
+            "value" : "正在建立本地连接"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "正在建立通道"
+            "value" : "正在建立本機連線"
           }
         }
       }
@@ -2587,7 +2591,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "設定精靈"
+            "value" : "配置"
           }
         },
         "en" : {
@@ -2834,6 +2838,23 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "向上輕掃"
+          }
+        }
+      }
+    },
+    "Run Poki Anytime again to send as text." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "说完后，再运行一次「随时 Poki」转成文字。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "說完後，再執行一次「隨時 Poki」轉成文字。"
           }
         }
       }
@@ -3090,25 +3111,25 @@
         }
       }
     },
-    "This iPhone is ready for Poki" : {
+    "Return to Poki to continue." : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ready for Poki"
+            "value" : "Return to Poki to continue."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此 iPhone 已可供 Poki 使用"
+            "value" : "返回 Poki 继续。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此 iPhone 已可供 Poki 使用"
+            "value" : "返回 Poki 繼續。"
           }
         }
       }
@@ -3182,7 +3203,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "开启回环"
+            "value" : "开启本地连接"
           }
         },
         "en" : {
@@ -3194,7 +3215,7 @@
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "開啟迴環"
+            "value" : "開啟本機連線"
           }
         }
       }
@@ -4446,6 +4467,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "繼續"
+          }
+        }
+      }
+    },
+    "Don’t ask again" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Don’t ask again"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不再询问"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不再詢問"
           }
         }
       }

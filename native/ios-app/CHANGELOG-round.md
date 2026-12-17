@@ -2,6 +2,11 @@
 
 What changed in each round, and what still needs the phone. Newest first.
 
+## Duo update (0.5.5, local build 3046.1, 2026-12-17)
+
+- Includes the upstream fixes for Duo screen capture and keeping the text selection in place while editing drafts.
+- Keeps sequential screenshot sharing and failed task indicators. Check that a fresh screenshot pastes as an image and that idle return works on both displays.
+
 ## Screenshot sharing and background setup (local build 1515.3 prepared, 2026-11-15)
 
 - Screenshot sharing uses apps sequentially. The chat can copy a fresh screenshot to this iPhone’s clipboard for pasting into the destination app; failed, missing, invalid and stale captures leave the clipboard unchanged.
@@ -14,6 +19,15 @@ What changed in each round, and what still needs the phone. Newest first.
 - Returning to Poki after the idle timeout keeps automation open until the return finishes; another idle tick cannot close it early.
 - Rebuilt with Xcode 27.1 / iOS 27.1 SDK. Physical Duo checks passed for Calculator screenshots and input, WhatsApp screenshots and controls, idle return, and subsequent sessions. A busy WhatsApp read can still require an internal retry.
 - Regression test fails on the original idle-return code and passes with the fix. Upstream: https://github.com/JosssphZhou/poki/pull/396
+
+## Optional Live Activities (Unreleased, 2026-11-15)
+
+- Turning off Live Activities no longer marks background setup as incomplete or displays “Poki can’t stay on in the background yet” when location permission is already granted. Live Activity status and approval buttons remain optional; normal notification and in-app approvals are unchanged.
+
+## Idle return to Poki (Unreleased, 2026-11-15)
+
+Changed:
+- Returning to Poki after the idle timeout keeps automation open until the return finishes. The foreground callback and another idle timer tick no longer close the session while it is still being used.
 
 ## Developer Mode only when the phone says so (2026-11-09, on standalone)
 

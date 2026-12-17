@@ -28,17 +28,67 @@ function runInstaller(state, { scenario = 'happy', env = {}, answer = {}, stateA
     env: { ...process.env, ...fastEnv, POKI_FAKE_SCENARIO: scenario, POKI_APPLE_ID: 'tester@example.com', POKI_SETUP_PASSWORD: 'correct horse', ...env },
   });
   const events = [];
+  const pendingAnswers = [];
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk; });
-  createInterface({ input: child.stdout }).on('line', async line => {
+  createInterface({ input: child.stdout }).on('line', line => {
     const event = JSON.parse(line);
     events.push(event);
-    if (event.event === 'wait' && answer[event.wait]) await answer[event.wait](event);
+    if (event.event !== 'wait' || !answer[event.wait]) return;
+    // EventEmitter does not await async listeners. Keep each answer's outcome
+    // so a failed simulated input is not reported only as an installer timeout.
+    const pending = Promise.resolve().then(() => answer[event.wait](event)).then(result =>
+      typeof result?.code === 'number' && result.code !== 0 ? { wait: event.wait, code: result.code } : null,
+      error => ({ wait: event.wait, code: typeof error?.code === 'number' ? error.code : null }));
+    pendingAnswers.push(pending);
   });
-  return new Promise(resolve => child.on('close', code => resolve({ code, events, stderr })));
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', async code => {
+      try {
+        const failures = (await Promise.all(pendingAnswers)).filter(Boolean);
+        // Do not print raw answer output: other tests assert credential secrecy.
+        assert.deepEqual(failures, [], 'Simulated person answer failed');
+        resolve({ code, events, stderr });
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
 }
 
 const sub = (state, ...args) => exec(process.execPath, [cli, ...args, '--state', state]);
+
+test('installer fixture reports a failed simulated answer instead of just a wait timeout', async t => {
+  const state = await stateDir(t);
+  await assert.rejects(
+    runInstaller(state, {
+      env: { POKI_INSTALL_WAIT_MS: '150' },
+      answer: { apple_code: async () => ({ code: 7, output: 'synthetic private answer output' }) },
+    }),
+    error => {
+      assert.deepEqual(error.actual, [{ wait: 'apple_code', code: 7 }]);
+      assert.doesNotMatch(error.message, /synthetic private answer output/);
+      return true;
+    },
+  );
+});
+
+test('installer fixture waits for a late answer before temporary state cleanup', async t => {
+  const state = await stateDir(t);
+  let completed = false;
+  const result = await runInstaller(state, {
+    env: { POKI_INSTALL_WAIT_MS: '150' },
+    answer: { apple_code: async () => {
+      await new Promise(resolve => setTimeout(resolve, 600));
+      await writeFile(join(state, 'late-answer-marker'), 'finished');
+      completed = true;
+    } },
+  });
+  assert.equal(result.code, 3, result.stderr);
+  assert.equal(completed, true, 'all answer callbacks must finish before test cleanup');
+  assert.equal(await readFile(join(state, 'late-answer-marker'), 'utf8'), 'finished');
+});
 
 test('update-only refuses configuration changes before contacting the phone', async t => {
   for (const args of [['--channel', 'beta'], ['--model-key', 'openai'], ['--model-key-item', 'saved-key'], ['--reinstall']]) {
@@ -263,7 +313,7 @@ test('the issue draft is only printed: it never runs gh, and it says the person 
   const template = await readFile(join(root, '.github/ISSUE_TEMPLATE/install-failure.yml'), 'utf8');
   const labels = [...template.matchAll(/^\s+label: (.+)$/gm)].map(m => m[1]);
   assert.deepEqual([...draft.matchAll(/^### (.+)$/gm)].map(m => m[1]), labels, 'the draft follows the install-failure template field by field');
-  assert.match(draft, /### Step it stopped at\n\nPair \(Trust This Computer\)\n/, 'the step is one of the template options');
+  assert.match(draft, /### Failed installation step\n\nPair \(Trust This Computer\)\n/, 'the step is one of the template options');
 });
 
 test('the agent guide documents every error code the installer can print', async () => {
@@ -729,4 +779,87 @@ test('a Poki too old to write its hello still counts as open once devicectl sees
   assert.match(events.find(e => e.event === 'skipped' && e.step === 'model_key').reason, /Settings > Models > Add Account/);
   assert.match(events.find(e => e.event === 'skipped' && e.step === 'loopback').reason, /10\.7\.0\.1/);
   assert.doesNotMatch(await mac.securityLog(), /api-key/, 'a Poki that cannot take the key does not make the installer read it');
+});
+
+test('wrong verification code reuses the pending sign-in once without re-running sign_in, and rate limits stop immediately', async t => {
+  await t.test('retries finish_sign_in on the same pending session and stops after two wrong codes', async t => {
+    const state = await stateDir(t);
+    const bridge = join(state, 'twofa-wrong.mjs');
+    const countsLog = join(state, 'counts.json');
+    await writeFile(bridge, `
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { writeFileSync } from 'node:fs';
+const child = spawn(process.execPath, [${JSON.stringify(fakeBridge)}], { stdio: ['pipe', 'pipe', 'inherit'] });
+const counts = { sign_in: 0, finish_sign_in: 0 };
+createInterface({ input: process.stdin }).on('line', line => {
+  const req = JSON.parse(line);
+  if (req.cmd === 'sign_in') counts.sign_in += 1;
+  if (req.cmd === 'finish_sign_in') {
+    counts.finish_sign_in += 1;
+    writeFileSync(${JSON.stringify(countsLog)}, JSON.stringify(counts));
+    process.stdout.write(JSON.stringify({ id: req.id, err: { kind: 'needs_person', message: 'Apple did not accept that verification code.' } }) + '\\n');
+    return;
+  }
+  writeFileSync(${JSON.stringify(countsLog)}, JSON.stringify(counts));
+  child.stdin.write(line + '\\n');
+}).on('close', () => child.stdin.end());
+createInterface({ input: child.stdout }).on('line', line => process.stdout.write(line + '\\n'));
+`);
+    let codePrompts = 0;
+    const result = await runInstaller(state, {
+      args: ['--bridge', bridge],
+      answer: {
+        ...personAnswers(state),
+        apple_code: async () => {
+          codePrompts += 1;
+          await typeCode(state, '000000\n');
+        },
+      },
+    });
+    assert.equal(result.code, 2, result.stderr);
+    assert.equal(result.events.at(-1).code, 'apple_code_wrong');
+    const counts = JSON.parse(await readFile(countsLog, 'utf8'));
+    assert.equal(counts.sign_in, 1, 'mistyping a code must never start a second SRP sign-in');
+    assert.equal(counts.finish_sign_in, 2, 'stops after two rejected codes so Apple does not lock the account');
+    assert.equal(codePrompts, 2);
+  });
+
+  await t.test('Apple rate limit stops immediately without rotating anisette or retrying sign_in', async t => {
+    const state = await stateDir(t);
+    const bridge = join(state, 'twofa-limit.mjs');
+    const countsLog = join(state, 'counts.json');
+    await writeFile(bridge, `
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { writeFileSync } from 'node:fs';
+const child = spawn(process.execPath, [${JSON.stringify(fakeBridge)}], { stdio: ['pipe', 'pipe', 'inherit'] });
+const counts = { sign_in: 0, set_anisette: 0 };
+createInterface({ input: process.stdin }).on('line', line => {
+  const req = JSON.parse(line);
+  if (req.cmd === 'sign_in') {
+    counts.sign_in += 1;
+    writeFileSync(${JSON.stringify(countsLog)}, JSON.stringify(counts));
+    process.stdout.write(JSON.stringify({
+      id: req.id,
+      err: {
+        kind: 'needs_person',
+        message: 'Apple has had too many sign-in attempts or codes for this Apple Account. Wait about an hour before you sign in again, because each new try asks Apple for another code.',
+      },
+    }) + '\\n');
+    return;
+  }
+  if (req.cmd === 'set_anisette') counts.set_anisette += 1;
+  writeFileSync(${JSON.stringify(countsLog)}, JSON.stringify(counts));
+  child.stdin.write(line + '\\n');
+}).on('close', () => child.stdin.end());
+createInterface({ input: child.stdout }).on('line', line => process.stdout.write(line + '\\n'));
+`);
+    const result = await runInstaller(state, { args: ['--bridge', bridge], answer: personAnswers(state) });
+    assert.equal(result.code, 2, result.stderr);
+    assert.equal(result.events.at(-1).code, 'apple_account_limit');
+    const counts = JSON.parse(await readFile(countsLog, 'utf8'));
+    assert.equal(counts.sign_in, 1, 'rate-limited sign-in must stop after the first response');
+    assert.equal(counts.set_anisette, 0, 'rate limit is per Apple Account and must not rotate anisette servers');
+  });
 });

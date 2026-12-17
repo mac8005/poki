@@ -15,9 +15,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 pub const DEFAULT_REMOTE: &str = "https://new.ani.sidestore.io";
-/// Servers tried in turn when Apple refuses one (ec -80045) or one does not answer. Checked Nov 7 2026: these hand out
-/// data that matches their client info; the old ani.sidestore.io does not (Mac info, Android data).
-pub const FALLBACK_REMOTES: &[&str] = &["https://new.ani.sidestore.io", "https://mac-ani.jkcoxson.com", "https://ani2.stikstore.app"];
+/// Servers tried in turn when Apple refuses one (ec -80045, or -22411 at the password step) or one
+/// does not answer. All of them hand out Mac data. The list follows iloader 2.4.2 (Nov 2026), which
+/// added ani.iloader.app and moved StikStore to ani3: ani2.stikstore.app and ani.jkcoxson.com serve
+/// Windows data that Apple accepts only about half the time and never with SMS codes.
+pub const FALLBACK_REMOTES: &[&str] =
+    &["https://new.ani.sidestore.io", "https://mac-ani.jkcoxson.com", "https://ani.iloader.app", "https://ani3.stikstore.app"];
 /// Retired: Apple has refused it since October 2026.
 const RETIRED_REMOTES: &[&str] = &["https://ani.sidestore.io"];
 pub const ROUTING_INFO: &str = "17106176";
@@ -26,7 +29,14 @@ pub const ROUTING_INFO: &str = "17106176";
 /// report, with -23782 ("A Mac with macOS version 10.13 or later is required"); akd on macOS 27 is
 /// accepted. `None` goes back to the server's values once servers report ones Apple accepts.
 pub const CLIENT_INFO_OVERRIDE: Option<(&str, &str)> =
-    Some(("<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>", "akd/1.0 CFNetwork/811.5.4"));
+    Some(("<Mac15,7> <Mac OS X;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>", "akd/1.0 CFNetwork/811.5.4"));
+
+/// The OS label GSA's edge accepts in `X-MMe-Client-Info`. Since November 2026 Apple answers a
+/// GrandSlam request whose client info names its OS `macOS;` with a 190-byte HTML 503 from
+/// `Server: Apple`, before any credential is read; the same model, version and build written
+/// `Mac OS X;` reaches the service. macOS itself (AKDevice) writes `macOS;`, so every source is
+/// passed through here, not only the override.
+pub fn edge_client_info(client_info: &str) -> String { client_info.replacen("<macOS;", "<Mac OS X;", 1) }
 
 /// One set of headers, good for about a minute.
 #[derive(Debug, Clone)]
@@ -117,8 +127,62 @@ impl Provider {
 
     pub fn source(&self) -> &Source { &self.source }
 
+    /// Pins this provider to `source` without discarding an already-connected remote client for the
+    /// same URL, so finishing a 2FA check stays on the exact "Mac" identity that asked for the code.
+    pub fn pin_source(&mut self, source: Source) {
+        if self.source != source {
+            self.source = source;
+            self.remote = None;
+            self.last = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(source: Source, headers: Headers) -> Self {
+        Provider { source, remote: None, last: Some(headers), fallbacks: Vec::new() }
+    }
+
+    /// Headers for finishing an in-flight 2FA sign-in: never rotates to another fallback server,
+    /// never switches from System to Remote, and never wipes `adi_pb` to provision a new identity.
+    pub async fn headers_pinned(&mut self) -> Result<Headers> {
+        #[cfg(test)]
+        if self.remote.is_none() && self.fallbacks.is_empty() {
+            if let Some(h) = &self.last {
+                return Ok(h.clone());
+            }
+        }
+        if let Some(h) = &self.last {
+            if h.fresh() {
+                return Ok(h.clone());
+            }
+        }
+        match &self.source {
+            Source::System => {
+                let map = system::headers()?;
+                let h = Headers { map: with_time(map), made_at: std::time::Instant::now() };
+                self.last = Some(h.clone());
+                Ok(h)
+            }
+            Source::Remote { url } => {
+                if self.remote.is_none() {
+                    self.remote = Some(remote::Client::new(url.clone()).await?);
+                }
+                let map = self.remote.as_mut().unwrap().headers_pinned().await?;
+                let h = Headers { map: with_time(map), made_at: std::time::Instant::now() };
+                self.last = Some(h.clone());
+                Ok(h)
+            }
+        }
+    }
+
     /// A fresh header set, provisioning the remote identity on first use.
     pub async fn headers(&mut self) -> Result<Headers> {
+        #[cfg(test)]
+        if self.remote.is_none() && self.fallbacks.is_empty() {
+            if let Some(h) = &self.last {
+                return Ok(h.clone());
+            }
+        }
         if let Some(h) = &self.last {
             if h.fresh() {
                 return Ok(h.clone());
@@ -302,6 +366,7 @@ pub mod remote {
             if let Some((client_info, user_agent)) = CLIENT_INFO_OVERRIDE {
                 info = ClientInfo { client_info: client_info.into(), user_agent: user_agent.into() };
             }
+            info.client_info = edge_client_info(&info.client_info);
             let state = State::load_or_new(&url)?.for_client(&info.client_info);
             Ok(Client { url, info, state, http })
         }
@@ -390,6 +455,13 @@ pub mod remote {
                 }
                 Err(e) => Err(e),
             }
+        }
+
+        pub async fn headers_pinned(&mut self) -> Result<HashMap<String, String>> {
+            if self.state.adi_pb.is_none() {
+                return Err(Error::msg("The saved machine identity for this sign-in is missing. Sign in again."));
+            }
+            self.fetch().await
         }
 
         async fn fetch(&self) -> Result<HashMap<String, String>> {
@@ -484,7 +556,7 @@ pub mod system {
                 let lu: Option<Retained<NSString>> = msg_send![&*device, localUserUUID];
                 if let Some(lu) = lu { map.insert("X-Apple-I-MD-LU".into(), lu.to_string()); }
                 let desc: Option<Retained<NSString>> = msg_send![&*device, serverFriendlyDescription];
-                if let Some(d) = desc { map.insert("X-Mme-Client-Info".into(), d.to_string()); }
+                if let Some(d) = desc { map.insert("X-Mme-Client-Info".into(), edge_client_info(&d.to_string())); }
                 let udid: Option<Retained<NSString>> = msg_send![&*device, uniqueDeviceIdentifier];
                 if let Some(u) = udid { map.insert("X-Mme-Device-Id".into(), u.to_string()); }
                 let locale: Option<Retained<AnyObject>> = msg_send![&*device, locale];
@@ -509,6 +581,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn client_info_never_names_its_os_the_way_the_edge_refuses() {
+        let (client_info, _) = CLIENT_INFO_OVERRIDE.unwrap();
+        assert!(!client_info.contains("<macOS;"), "{client_info}");
+        assert_eq!(
+            edge_client_info("<Mac17,2> <macOS;26.3.1;25D2128> <com.apple.AuthKit/1 ((null)/1.0)>"),
+            "<Mac17,2> <Mac OS X;26.3.1;25D2128> <com.apple.AuthKit/1 ((null)/1.0)>"
+        );
+        let already = "<MacBookPro18,3> <Mac OS X;13.4.1;22F8> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        assert_eq!(edge_client_info(already), already);
+    }
+
+    #[test]
     fn an_identity_provisioned_as_another_client_is_provisioned_again() {
         let (client_info, _) = CLIENT_INFO_OVERRIDE.unwrap();
         // Saved before the override: no client_info, an adi.pb from the server's Mac OS X 10.12.6.
@@ -527,11 +611,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_that_does_not_answer_is_skipped_for_the_next_fallback() {
-        // Three local ports nothing listens on: each connection is refused at once.
+        // Three local ports held bound but never listening, so each connection is refused at once and
+        // no other test's server can take the port while this one runs.
+        let mut held = Vec::new();
         let mut urls = Vec::new();
         for _ in 0..3 {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            urls.push(format!("http://127.0.0.1:{}", l.local_addr().unwrap().port()));
+            let s = tokio::net::TcpSocket::new_v4().unwrap();
+            s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            urls.push(format!("http://127.0.0.1:{}", s.local_addr().unwrap().port()));
+            held.push(s);
         }
         let mut p = Provider::new(Source::Remote { url: urls[0].clone() });
         p.fallbacks = urls.clone();

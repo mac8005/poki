@@ -97,6 +97,10 @@ enum Cmd {
         /// last attempt named. Every app it signed stops opening until it is installed again.
         #[arg(long)]
         replace_certificate: bool,
+        /// Close Poki on the device when it is running and an update would replace it. Without
+        /// it, the install stops with the error kind poki_running so the person can be asked.
+        #[arg(long)]
+        close_poki: bool,
     },
     /// Sign an IPA for a team without installing it.
     Sign {
@@ -154,7 +158,7 @@ enum Cmd {
         #[arg(long)]
         filter: Option<String>,
     },
-    /// A support bundle with secrets taken out.
+    /// Save a support bundle. Review identifiers, paths and raw logs before sharing.
     Support {
         #[arg(long)]
         udid: Option<String>,
@@ -210,6 +214,16 @@ enum McpCmd {
     Check { url: String },
     /// Client setups for the link.
     Snippets { url: String },
+    /// Poki MCP for agents on this computer (stdio): the phone over USB, else Wi-Fi, else the
+    /// relay, plus Poki Setup's own steps as a tool. Add it to an agent with `mcp connect`.
+    Serve {
+        /// An iOS Simulator with WebDriverAgent at POKI_WDA_URL instead of a phone, through
+        /// PokiCore on this Mac (poki-core-mac).
+        #[arg(long)]
+        simulator: bool,
+    },
+    /// How to add Poki MCP to Claude Code, Codex, Cursor and other agents on this computer.
+    Connect,
 }
 
 fn qr_text(text: &str) -> String {
@@ -249,7 +263,9 @@ fn classify(e: &anyhow::Error) -> (&'static str, i32) {
         return ("needs_code", EXIT_NEEDS_CODE);
     }
     match e.downcast_ref::<poki_setup_core::Error>() {
+        Some(poki_setup_core::Error::NeedsCode(_)) => ("needs_code", EXIT_NEEDS_CODE),
         Some(poki_setup_core::Error::NeedsPerson(_)) => ("needs_person", EXIT_PERSON),
+        Some(poki_setup_core::Error::Keychain(_)) => ("keychain", EXIT_PERSON),
         Some(poki_setup_core::Error::CertificateLimit(_)) => ("certificate_limit", EXIT_PERSON),
         Some(poki_setup_core::Error::Apple { .. }) => ("apple", EXIT_FAILED),
         Some(poki_setup_core::Error::Device(_)) => ("device", EXIT_FAILED),
@@ -290,8 +306,6 @@ fn finish(json: bool, value: serde_json::Value, text: impl AsRef<str>) -> Result
     Ok(())
 }
 
-const PENDING: &str = "pending-sign-in";
-
 fn read_password(from_stdin: bool) -> Result<String> {
     if let Ok(p) = std::env::var("POKI_SETUP_PASSWORD") {
         if !p.is_empty() {
@@ -311,8 +325,69 @@ fn read_password(from_stdin: bool) -> Result<String> {
     Ok(rpassword::prompt_password("Apple ID password: ")?)
 }
 
+fn cli_env_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    match rust_log.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => tracing_subscriber::EnvFilter::new(v),
+        None => tracing_subscriber::EnvFilter::new(format!(
+            "error,{}=info",
+            poki_setup_core::apple::gsa::CODE_REQUEST_LOG_TARGET
+        )),
+    }
+}
+
+struct FileOrSink(Option<std::fs::File>);
+
+impl std::io::Write for FileOrSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match &mut self.0 {
+            Some(f) => f.write(buf),
+            None => Ok(buf.len()),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match &mut self.0 {
+            Some(f) => f.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Asks for the code until Apple takes it, and stops when Apple is rate-limiting or the sign-in has
+/// to start again. `ask` prompts the person; `finish` checks one code and hands back the
+/// verification step the signer kept.
+async fn enter_codes(
+    mut current: poki_setup_core::apple::gsa::Pending,
+    mut ask: impl FnMut() -> Result<String>,
+    mut finish: impl AsyncFnMut(poki_setup_core::apple::gsa::Pending, String) -> (poki_setup_core::Result<()>, Option<poki_setup_core::apple::gsa::Pending>),
+) -> Result<()> {
+    loop {
+        let code = ask()?;
+        let (res, saved) = finish(current.clone(), code).await;
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if poki_setup_core::apple::gsa::is_rate_limit(&e) || poki_setup_core::apple::gsa::is_incomplete_session(&e) => return Err(e.into()),
+            Err(e) => {
+                current = saved.unwrap_or(current);
+                if current.failed_attempts >= 2 {
+                    return Err(e.into());
+                }
+                eprintln!("{e}");
+            }
+        }
+    }
+}
+
 async fn run() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    let file = poki_setup_core::paths::log_dir()
+        .ok()
+        .and_then(|d| std::fs::OpenOptions::new().create(true).append(true).open(d.join("poki-setup.log")).ok());
+    let writer = std::io::stderr.and(std::sync::Mutex::new(FileOrSink(file)));
+    tracing_subscriber::fmt()
+        .with_env_filter(cli_env_filter(std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV).ok().as_deref()))
+        .with_ansi(false)
+        .with_writer(writer)
+        .init();
     let cli = Cli::parse();
     let reporter = if cli.json { json_reporter() } else { Reporter::stderr() };
     match cli.cmd {
@@ -387,10 +462,12 @@ async fn run() -> Result<()> {
         Cmd::Login { apple_id, password_stdin, code, keep_password, anisette } => {
             let mut signer = setup::Signer::open()?;
             if let Some(code) = code {
-                let saved = poki_setup_core::apple::store::secret_get(PENDING).ok_or_else(|| anyhow!("No sign-in is waiting for a code. Run `poki-setup login <email>` first."))?;
-                let pending: poki_setup_core::apple::gsa::Pending = serde_json::from_str(&saved)?;
+                let mut pending = signer.pending().cloned().or_else(poki_setup_core::apple::store::load_pending).ok_or_else(|| anyhow!("No sign-in is waiting for a code. Run `poki-setup login <email>` first."))?;
+                if keep_password {
+                    signer.set_pending_keep_password(true);
+                    pending.keep_password = true;
+                }
                 signer.finish_sign_in(pending, &code).await?;
-                let _ = poki_setup_core::apple::store::secret_delete(PENDING);
             } else {
                 let apple_id = apple_id.ok_or_else(|| anyhow!("Give the Apple Account email: poki-setup login you@example.com"))?;
                 if let Some(a) = anisette {
@@ -404,11 +481,17 @@ async fn run() -> Result<()> {
                     };
                     use std::io::IsTerminal;
                     if cli.json || password_stdin || !std::io::stdin().is_terminal() {
-                        poki_setup_core::apple::store::secret_set(PENDING, &serde_json::to_string(&pending)?)?;
                         return Err(NeedsCode(format!("Apple sent a six-digit code to {via}. Ask the person for it, then run: poki-setup login --code <code>")).into());
                     }
-                    let code = rpassword::prompt_password(format!("Apple sent a code to {via}. Code: "))?;
-                    signer.finish_sign_in(pending, &code).await?;
+                    enter_codes(
+                        pending,
+                        || Ok(rpassword::prompt_password(format!("Apple sent a code to {via}. Code: "))?),
+                        async |p, code| {
+                            let r = signer.finish_sign_in(p, &code).await;
+                            (r, signer.pending().cloned())
+                        },
+                    )
+                    .await?;
                 }
             }
             let team = signer.team().await?;
@@ -441,7 +524,7 @@ async fn run() -> Result<()> {
                 }
             })
         }
-        Cmd::Install { udid, ipa, signing_zip, hand_off, seed_ddi, wait, replace_certificate } => {
+        Cmd::Install { udid, ipa, signing_zip, hand_off, seed_ddi, wait, replace_certificate, close_poki } => {
             if replace_certificate && poki_setup_core::apple::identity::approve_replacement()? == 0 {
                 return Err(anyhow!("No certificate is waiting to be replaced. Run install without --replace-certificate first; it names the certificate if your account is at its limit."));
             }
@@ -449,7 +532,7 @@ async fn run() -> Result<()> {
             if !signer.signed_in() {
                 return Err(anyhow!("Sign in first: poki-setup login you@example.com"));
             }
-            let done = setup::run(&mut signer, setup::Options { udid, ipa, signing_zip, wait: Some(Duration::from_secs(wait)), hand_off, seed_ddi }, &reporter).await?;
+            let done = setup::run(&mut signer, setup::Options { udid, ipa, signing_zip, wait: Some(Duration::from_secs(wait)), hand_off, seed_ddi, test_build: None, close_poki }, &reporter).await?;
             for n in &done.notes {
                 reporter.note("install", n.clone());
             }
@@ -459,7 +542,7 @@ async fn run() -> Result<()> {
             }
             println!("{line}");
             if let Some(server) = done.handoff {
-                println!("\nOpen Poki on the iPhone and scan this to give it the pairing file:\n{}\n{}", server.handoff.link, qr_text(&server.handoff.link));
+                println!("\nScan this code with the iPhone's Camera on the same Wi-Fi, or open this link on the iPhone:\n{}\n{}", server.handoff.link, qr_text(&server.handoff.link));
                 server.wait_fetched(Duration::from_secs(600)).await;
             }
             Ok(())
@@ -545,7 +628,10 @@ async fn run() -> Result<()> {
             RelayCmd::Deploy { account } => {
                 let token = match std::env::var("CLOUDFLARE_API_TOKEN") {
                     Ok(t) if !t.is_empty() => t,
-                    _ => rpassword::prompt_password("Cloudflare API token (Edit Cloudflare Workers template): ")?,
+                    _ => {
+                        eprintln!("Create a token for the Cloudflare account you want to use: {}", relay::token_setup_url());
+                        rpassword::prompt_password("Cloudflare API token: ")?
+                    }
                 };
                 let cf = relay::Cloudflare::new(&token)?;
                 let accounts = cf.accounts().await?;
@@ -620,6 +706,22 @@ async fn run() -> Result<()> {
                 }
                 Ok(())
             }
+            McpCmd::Serve { simulator } => {
+                let mut server = poki_setup_core::mcpserve::Server::new(agent::cli_path());
+                server.simulator = simulator;
+                let server = std::sync::Arc::new(server);
+                server.serve_stdio().await?;
+                Ok(())
+            }
+            McpCmd::Connect => {
+                let cli_path = agent::cli_path().map(|p| p.display().to_string()).unwrap_or_else(|| "poki-setup".into());
+                let snippets = mcp::local_snippets(&cli_path);
+                out(cli.json, &serde_json::json!({ "command": cli_path, "args": ["mcp", "serve"], "snippets": snippets.iter().map(|(t, b)| serde_json::json!({"client": t, "setup": b})).collect::<Vec<_>>() }), |_| {
+                    for (title, body) in &snippets {
+                        println!("## {title}\n{body}\n");
+                    }
+                })
+            }
         },
         Cmd::Release { all: false } => {
             let r = release::latest().await?;
@@ -639,5 +741,162 @@ async fn run() -> Result<()> {
             println!("Channel: {}", release::channel().title());
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cli_env_filter, enter_codes};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    struct BufGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for BufGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = BufGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufGuard(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn default_cli_filter_outputs_2fa_code_request_without_rust_log() {
+        let dir = std::env::temp_dir().join(format!("poki-cli-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe {
+            std::env::set_var("POKI_SETUP_HOME", &dir);
+            std::env::set_var("POKI_SETUP_FILE_SECRETS", "1");
+        }
+
+        let out = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(cli_env_filter(None))
+            .with_ansi(false)
+            .with_writer(out.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("ordinary info noise that should stay quiet by default");
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("GET /v3/client_info") {
+                            r#"{"client_info":"<Mac15,7>","user_agent":"akd/1.0"}"#
+                        } else {
+                            "{\"result\":\"Headers\",\"X-Apple-I-MD-M\":\"mid-1\",\"X-Apple-I-MD\":\"otp\\nbreak\",\"X-Apple-I-MD-RINFO\":\"17106176\"}"
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                    }
+                });
+
+                use sha2::{Digest, Sha256};
+                let mut hash = [0u8; 6];
+                hash.copy_from_slice(&Sha256::digest(url.as_bytes())[..6]);
+                let tag: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                let ani_dir = poki_setup_core::paths::anisette_dir().unwrap();
+                let client_info = poki_setup_core::apple::anisette::CLIENT_INFO_OVERRIDE.map(|(c, _)| c.to_string());
+                let state = poki_setup_core::apple::anisette::remote::State {
+                    keychain_identifier: vec![2u8; 16],
+                    adi_pb: Some(b"provisioned-adi".to_vec()),
+                    client_info,
+                };
+                std::fs::write(ani_dir.join(format!("state-{tag}.json")), serde_json::to_vec(&state).unwrap()).unwrap();
+
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+                let pending: poki_setup_core::apple::gsa::Pending = serde_json::from_value(serde_json::json!({
+                    "apple_id": "person@example.com",
+                    "password": "synthetic-secret-password",
+                    "keep_password": false,
+                    "session": {
+                        "apple_id": "person@example.com",
+                        "adsid": "000123-abc",
+                        "gs_idms_token": "idms-tok-1",
+                        "first_name": "Test",
+                        "last_name": "Person",
+                        "sk": "Bw==",
+                        "c": "Yw=="
+                    },
+                    "via": "trusted_device",
+                    "phone_id": 0,
+                    "anisette": { "kind": "remote", "url": url },
+                    "created_at": now - 120,
+                    "last_sent_at": now - 120
+                }))
+                .unwrap();
+                poki_setup_core::apple::store::save_pending(&pending).unwrap();
+
+                let mut signer = poki_setup_core::setup::Signer::open().unwrap();
+                let _ = signer.resend_code().await;
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let rendered = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            rendered.contains("2fa-code-request path=ask_trusted_device caller=resend_code"),
+            "CLI must print 2fa-code-request by default without RUST_LOG, got: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("ordinary info noise"),
+            "CLI default filter must keep non-counting INFO logs quiet, got: {rendered:?}"
+        );
+        assert!(!rendered.contains("person@example.com") && !rendered.contains("synthetic-secret-password"));
+    }
+
+    #[tokio::test]
+    async fn code_prompt_stops_once_apple_needs_a_fresh_sign_in() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let pending: poki_setup_core::apple::gsa::Pending = serde_json::from_value(serde_json::json!({
+            "apple_id": "person@example.com",
+            "password": "synthetic-saved-password",
+            "keep_password": true,
+            "session": {"apple_id": "person@example.com", "adsid": "000123-abc", "gs_idms_token": "tok", "first_name": "Test", "last_name": "Person", "sk": "", "c": ""},
+            "via": "trusted_device",
+            "phone_id": 0,
+            "created_at": now - 10,
+            "last_sent_at": now - 10
+        }))
+        .unwrap();
+        let mut prompts = 0;
+        let res = enter_codes(
+            pending,
+            || {
+                prompts += 1;
+                if prompts > 3 {
+                    anyhow::bail!("asked for a code {prompts} times");
+                }
+                Ok("654321".into())
+            },
+            // What the signer answers when Apple takes the code but opens no session.
+            async |_, _| (Err(poki_setup_core::apple::gsa::incomplete_session()), None),
+        )
+        .await;
+        assert_eq!(prompts, 1, "the person must not be asked for another code once the sign-in has to start again");
+        assert!(res.unwrap_err().to_string().contains("Sign in again"));
     }
 }

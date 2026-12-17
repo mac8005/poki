@@ -38,8 +38,8 @@ pub struct Config {
     #[serde(default)]
     pub in_process: bool,
     /// A file the mounted developer disk image puts on the phone, as the app's own process sees it.
-    /// In-process, when the loopback refuses the connection and this file is there, the app opens its
-    /// own session on the image. None: no such fallback.
+    /// In-process, if the loopback refuses or drops the connection and this file is there,
+    /// the app opens its own session on the image. None: no such fallback.
     #[serde(default)]
     pub ddi_marker: Option<PathBuf>,
 }
@@ -95,7 +95,7 @@ impl Launcher {
     }
 
     pub fn status(&self) -> Value {
-        self.status.lock().unwrap().clone()
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn set(&self, state: &str, attempt: u32, extra: Value) {
@@ -103,7 +103,7 @@ impl Launcher {
         if let (Some(object), Value::Object(more)) = (value.as_object_mut(), extra) {
             object.extend(more);
         }
-        *self.status.lock().unwrap() = value.clone();
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = value.clone();
         (self.emit)(value);
     }
 
@@ -116,7 +116,7 @@ impl Launcher {
     /// Runs the supervisor on a thread of its own with a single-threaded runtime: idevice's futures
     /// are not all provably Send, which a multi-threaded spawn would need.
     pub fn start(self: std::sync::Arc<Self>) {
-        let mut thread = self.thread.lock().unwrap();
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
         if thread.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
@@ -141,7 +141,7 @@ impl Launcher {
     pub fn stop(&self) {
         self.commands.send_replace(Command::Stop);
         // The thread sees the command at its next step and ends; it is not waited for here.
-        self.thread.lock().unwrap().take();
+        self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.set("idle", 0, json!({}));
     }
 
@@ -222,17 +222,17 @@ impl Launcher {
         let mut device = match Device::open(config.device_address, &mut pairing, Duration::from_secs(20)).await {
             Ok(device) => device,
             // On cellular the loopback can refuse the connection (GitHub issue 35) while the image
-            // mounted earlier is still there: the app's own session needs neither. It is ready only
-            // once that session opens, and nothing here checked the pairing. The refusal's words go
-            // with it, for the app's log. While the app looks for a moved remote pairing port on
+            // mounted earlier is still there. A proxy can also accept and drop the handshake.
+            // The app's own session needs neither. It is ready only after that session opens;
+            // nothing here checked pairing. Keep the transport error in the app's log. While the app looks for a moved remote pairing port on
             // Wi-Fi, a refusal is `NotListening` and waits for that port; once the search ends, the
             // same refusal comes here again.
             Err(failure)
                 if config.in_process
-                    && failure.remote_stage == Some(Stage::Connect)
+                    && matches!(failure.remote_stage, Some(Stage::Connect | Stage::HandshakeDropped))
                     && config.ddi_marker.as_deref().is_some_and(Path::is_file) =>
             {
-                let status = json!({"runner": "in-process", "code": "local_ddi", "detail": failure.detail});
+                let status = json!({"runner": "in-process", "code": "local_ddi", "detail": failure.detail, "loopbackHandshakeDropped": failure.remote_stage == Some(Stage::HandshakeDropped)});
                 return Self::hold_in_process(&me, attempt, status, commands).await;
             }
             Err(failure) => return Err(failure),
@@ -303,5 +303,58 @@ impl Launcher {
         drop(device);
         me.set("launching", attempt, json!({"pairing": kind, "ios": ios, "detail": reason}));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+
+    fn launcher(emit: impl Fn(Value) + Send + Sync + 'static) -> Arc<Launcher> {
+        let config = serde_json::from_value(json!({"pairing_file": "", "in_process": true})).unwrap();
+        Arc::new(Launcher::new(config, Box::new(emit)))
+    }
+
+    fn poison<T: Send>(mutex: &Mutex<T>) {
+        thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _guard = mutex.lock().expect("mutex should start healthy");
+                panic!("poison the mutex");
+            });
+            assert!(holder.join().is_err());
+        });
+    }
+
+    #[test]
+    fn status_remains_readable_and_writable_after_poisoning() {
+        let launcher = launcher(|_| {});
+        launcher.set("connecting", 1, json!({}));
+        poison(&launcher.status);
+        assert_eq!(launcher.status()["state"], "connecting");
+
+        launcher.set("running", 2, json!({}));
+        let status = launcher.status();
+        assert_eq!(status["state"], "running");
+        assert_eq!(status["attempt"], 2);
+    }
+
+    #[test]
+    fn launcher_can_stop_and_start_after_thread_lock_poisoning() {
+        let (failed, events) = mpsc::channel();
+        let launcher = launcher(move |event| {
+            if event["state"] == "failed" {
+                let _ = failed.send(event);
+            }
+        });
+        poison(&launcher.thread);
+        launcher.stop();
+        launcher.clone().start();
+        let failure = events.recv_timeout(Duration::from_secs(5));
+        launcher.stop();
+
+        assert_eq!(failure.expect("launcher should report the missing pairing file")["code"], "pairing");
+        assert_eq!(launcher.status()["state"], "idle");
     }
 }

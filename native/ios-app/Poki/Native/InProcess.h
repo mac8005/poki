@@ -11,6 +11,15 @@ typedef NS_ENUM(NSInteger, PKDelivery) {
     PKDeliveryUnknown = 2,
 };
 
+typedef NS_ENUM(NSInteger, PKUnlockResult) {
+    PKUnlockResultUnavailable,
+    PKUnlockResultUnlocked,
+    PKUnlockResultSubmissionUnconfirmed,
+    PKUnlockResultKeypadUnavailable,
+    PKUnlockResultTouchRejected,
+    PKUnlockResultSubmissionIncomplete,
+};
+
 /// One point of a finger's path: where it is `offset` seconds after the gesture starts.
 @interface PKTouchPoint : NSObject
 @property (nonatomic, readonly) CGPoint point;
@@ -43,10 +52,28 @@ typedef struct {
 
 /// Finds the pane on the opposite edge of a side-by-side window; CGRectNull for other layouts.
 FOUNDATION_EXPORT CGRect PKPeerPane(CGRect screen, CGRect window);
+/// The upright, full-size AX window, or CGRectNull when its axes cannot be determined.
+FOUNDATION_EXPORT CGRect PKDuoFullWindow(id _Nullable root);
+/// Converts upright points to the physical panel's fixed portrait coordinates.
+FOUNDATION_EXPORT BOOL PKDuoFixedBasis(CGSize size, NSInteger orientation, CGAffineTransform *basis);
 
 /// Returns a launcher touch point only when the visible labels and accessibility frames agree on one target.
 FOUNDATION_EXPORT CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> *candidates,
                                                     NSDictionary<NSString *, NSArray<NSValue *> *> *visibleLabels, BOOL menu);
+
+/// One flattened accessibility element returned directly in-process without XML serialization.
+@interface PKElementNode : NSObject
+@property (nonatomic, copy) NSString *type;
+@property (nonatomic, copy, nullable) NSString *label;
+@property (nonatomic, copy, nullable) NSString *value;
+@property (nonatomic, copy, nullable) NSString *identifier;
+@property (nonatomic) CGRect frame;
+@property (nonatomic) NSInteger depth;
+@property (nonatomic) NSInteger node;
+@property (nonatomic) NSInteger end;
+@property (nonatomic) BOOL enabled;
+@property (nonatomic) BOOL selected;
+@end
 
 /// UI automation from Poki's own process: the XCTest daemon session (testmanagerd), Automation Mode,
 /// and synthesized touch and text events. No runner app and no port. Every method blocks, so call it
@@ -57,6 +84,15 @@ FOUNDATION_EXPORT CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSAr
 /// Loads the developer frameworks only. Does not open a session or ask for the passcode.
 - (BOOL)developerFrameworksAvailable;
 + (BOOL)canUseDuoSplitView;
+/// The visible Poki scene on Duo: "left", "right", "fullscreen", or "split-unknown" until a split side is confirmed.
+- (nullable NSString *)duoPlacement;
+@property (nonatomic, readonly) BOOL hasDuoCompanion;
+/// Start tracking a chat task that was submitted from a visible Duo pane.
+- (BOOL)beginDuoCompanionTask;
+/// Bind the companion before the model starts. Call on the runner queue after automation is ready.
+- (BOOL)bindDuoCompanionTarget;
+- (void)endDuoCompanionTask;
+@property (nonatomic, readonly) BOOL hasDuoCompanionTask;
 /// Loads the Developer libraries, opens the daemon session and enables Automation Mode, or reuses an
 /// enable of the same session and generation. Keys: ok, code, detail, generation, reused, seconds.
 - (NSDictionary<NSString *, id> *)prepare;
@@ -89,11 +125,17 @@ FOUNDATION_EXPORT CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSAr
 /// the viewport (the one noted last stands), as that lookup would wait behind a request testmanagerd is
 /// still serving.
 - (nullable NSData *)screenshot:(NSString *_Nullable *_Nullable)code refreshViewport:(BOOL)refreshViewport;
+/// An explicit companion capture can return its confirmed selection and app with the image.
+- (nullable NSData *)screenshot:(NSString *_Nullable *_Nullable)code refreshViewport:(BOOL)refreshViewport
+                     observation:(NSDictionary *_Nullable *_Nullable)observation;
 /// The latest accessibility request this process gave up on that testmanagerd is still serving: keys
 /// pid (0: the accessibility server, -1: a lookup of the app in front) and seconds. nil when none is.
 - (nullable NSDictionary<NSString *, id> *)unanswered;
-/// The app in front: bundleId, name, pid. Empty when accessibility gives none.
+/// The app in front: bundleId, name, pid, and pokiPane when it is beside Poki.
 - (NSDictionary<NSString *, id> *)frontApp;
+/// Fast guard for input refusal: returns NO immediately when Poki's own scene is not visible,
+/// avoiding an AX round-trip and name snapshot on every touch or key burst.
+- (BOOL)isPokiFrontApp;
 /// Confirms a named app icon or its Split View menu item from the system tree and a fresh local screenshot.
 - (nullable PKOutcome *)openWorkspaceLauncherItem:(NSArray<NSString *> *)labels menu:(BOOL)menu;
 /// Select a side of a two-app inner display, or clear the selection with "auto".
@@ -105,8 +147,10 @@ FOUNDATION_EXPORT CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSAr
 /// The pane used for the latest read, or CGRectNull for a full-screen app. Both the screenshot
 /// and the tree use points relative to the pane. Gestures add its origin back before dispatch.
 @property (nonatomic, readonly) CGRect viewport;
-/// Reads the geometry of Poki's visible scene. Falls back to the main screen when it is hidden.
+/// Current geometry without a new XCTest request, including the last observed full-screen Duo panel.
 - (PKDisplayGeometry)displayGeometry;
+/// Renews the full-screen Duo geometry before reporting the dimensions of a read.
+- (PKDisplayGeometry)readDisplayGeometry;
 /// Sends upright display coordinates using the same display geometry that bounded the gesture.
 - (PKOutcome *)touch:(NSArray<NSArray<PKTouchPoint *> *> *)fingers timeout:(double)timeout geometry:(PKDisplayGeometry)geometry;
 /// The front app's elements in WebDriverAgent's XML source format, and the element with the
@@ -115,11 +159,21 @@ FOUNDATION_EXPORT CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSAr
 /// The same, bounded as WebDriverAgent's snapshotMaxDepth and snapshotMaxChildren settings bound
 /// it (0 for either: no bound beyond the AX server's own), so a dense screen reads in time.
 - (nullable NSString *)sourceXML:(NSDictionary *_Nullable *_Nullable)focused maxDepth:(NSInteger)maxDepth maxChildren:(NSInteger)maxChildren code:(NSString *_Nullable *_Nullable)code;
+/// Direct structured element tree + front-app metadata without XML or JSON round-tripping.
+- (nullable NSArray<PKElementNode *> *)sourceSnapshot:(NSDictionary *_Nullable *_Nullable)frontInfo
+                                              focused:(NSDictionary *_Nullable *_Nullable)focused
+                                             maxDepth:(NSInteger)maxDepth
+                                          maxChildren:(NSInteger)maxChildren
+                                                 code:(NSString *_Nullable *_Nullable)code;
 /// home, lock, volumeUp or volumeDown. Nil when pressed, else why not.
 - (nullable NSString *)press:(NSString *)name;
 /// launch, activate or terminate an app by its bundle id. Nil when done, else why not.
 - (nullable NSString *)app:(NSString *)bundle action:(NSString *)action;
 - (BOOL)screenLocked;
+/// Uses an already authorized session. The passcode stays in the app; the daemon receives touch events.
+- (BOOL)prepareForUnlock;
+- (PKUnlockResult)unlockPhoneWithPasscode:(NSString *)passcode timeout:(double)timeout allowed:(BOOL (^)(void))allowed
+    NS_SWIFT_NAME(unlockPhone(withPasscode:timeout:allowed:));
 /// The current session's generation: it goes up when the daemon session is replaced.
 - (uint64_t)generation;
 /// A trial for ending the session: opens a session of its own (not the shared one that XCUIAutomation
@@ -127,6 +181,12 @@ FOUNDATION_EXPORT CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSAr
 /// connection to testmanagerd and waits for the invalidation handler. Run it in a fresh Poki process
 /// before anything opens the shared session. The dictionary says what each step returned and when.
 - (NSDictionary<NSString *, id> *)separateSessionTrialAt:(CGPoint)point hold:(double)hold;
+/// Screen History's question (issue 484): what this process can read with Automation Mode off. Uses
+/// the session as it is, opening one without Automation Mode when none is open, and asks for the app
+/// in front and its element tree. Never turns Automation Mode on. Keys: code, automation_on,
+/// automation_on_after, accessibility_loaded, front_ok, front_bundle, tree_ok, tree_elements, and
+/// each part's seconds and error.
+- (NSDictionary<NSString *, id> *)quietReadTrial;
 @end
 
 NS_ASSUME_NONNULL_END

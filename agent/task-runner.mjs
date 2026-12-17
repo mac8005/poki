@@ -221,7 +221,7 @@ export class PhoneTask extends EventEmitter {
   async #startModel(definitions) {
     this.modelStarted = performance.now();
     this.modelToolMilliseconds = this.snapshot.metrics.toolMilliseconds;
-    const instructions = [this.poki.instructions, await readFile(new URL('./skills/iphone-unlock/SKILL.md', import.meta.url), 'utf8'), await readFile(new URL('./prompts/call-draft.md', import.meta.url), 'utf8'), await readFile(new URL('./prompts/pi-app.md', import.meta.url), 'utf8')].join('\n\n');
+    const instructions = [await readFile(new URL('./prompts/pi-app.md', import.meta.url), 'utf8'), this.poki.instructions, await readFile(new URL('./prompts/call-draft.md', import.meta.url), 'utf8'), await readFile(new URL('./skills/iphone-unlock/SKILL.md', import.meta.url), 'utf8')].join('\n\n');
     const dynamicTools = definitions.filter(tool => allowedTools.has(tool.name) && !['poki_mcp_status', 'get_foreground_app'].includes(tool.name)).map(tool => ({
       type: 'function', name: tool.name, description: tool.description + (!observations.has(tool.name) ? '\nA successful action also returns a fresh structured observation, including foreground and element refs. Use it before requesting another observation.' : ''), inputSchema: tool.inputSchema,
     }));
@@ -237,7 +237,7 @@ export class PhoneTask extends EventEmitter {
       batch.inputSchema.properties.commands.items.properties.tool = { type: 'string', enum: dynamicTools.filter(tool => !['batch_commands', 'list_apps'].includes(tool.name)).map(tool => tool.name) };
     }
     dynamicTools.push(
-      { type: 'function', name: 'unlock_device', description: 'Use the locally configured iPhone passcode after observing a matching empty six-digit 402x874 portrait keypad. Never include a password in arguments. Returns a fresh screenshot for verification.', inputSchema: object({ keypadConfirmed: { type: 'boolean' } }, ['keypadConfirmed']) },
+      { type: 'function', name: 'unlock_device', description: 'Use the locally configured iPhone passcode after observing an empty passcode entry on the lock screen: a 4- or 6-digit code on the 402x874 portrait keypad, or any other passcode (custom numeric or alphanumeric), which the helper enters only after it reads the lock screen and its empty entry in the accessibility tree. Never include a password in arguments. Returns a fresh screenshot for verification.', inputSchema: object({ keypadConfirmed: { type: 'boolean' } }, ['keypadConfirmed']) },
       { type: 'function', name: 'report_plan', description: 'Publish a plan before phone actions. Update currentStep (1-based) on each step. title names the task.', inputSchema: object({ steps: { type: 'array', items: string, minItems: 1, maxItems: 8 }, currentStep: { type: 'integer', minimum: 1, maximum: 8 }, title: string }, ['steps', 'currentStep']) },
       { type: 'function', name: 'finish_task', description: 'Finish after the last observation verifies the requested result. If unable to complete, set success=false and explain what was completed, what blocked completion and what was tried. details must contain the requested facts, not only a page title; every value must match a whole current label or value. Declare answer.kind: action for a performed change, field for fixed values, list for requested entries. Read tasks must never use action. For field, items select current refs and label/value; when a field is combined into a label such as "Capacity,90%", use prefix "Capacity," and suffix "%" to preserve the field identity while reading a new value. For list, items select all requested current rows in order with their names/times; start_ref and end_ref identify unique section labels immediately before and after those rows. Omit section refs if no reliable boundaries exist. Never invent refs or use a heading as a requested value.', inputSchema: object({ success: { type: 'boolean' }, summary: string, details: { type: 'array', items: object({ label: string, value: string }, ['label', 'value']) }, answer: object({ kind: { type: 'string', enum: ['action', 'field', 'list'] }, items: { type: 'array', items: object({ ref: string, field: { type: 'string', enum: ['label', 'value'] }, prefix: string, suffix: string }, ['ref', 'field']) }, start_ref: string, end_ref: string }, ['kind']) }, ['success', 'summary', 'details', 'answer']) },
     );
@@ -385,7 +385,7 @@ export class PhoneTask extends EventEmitter {
       return textResult('Result recorded. Explain it briefly to the user.');
     }
     if (name === 'unlock_device') {
-      if (args.keypadConfirmed !== true) return { success: false, contentItems: [{ type: 'inputText', text: 'Observe the keypad layout and current input before using the six-digit helper.' }] };
+      if (args.keypadConfirmed !== true) return { success: false, contentItems: [{ type: 'inputText', text: 'Observe the lock screen passcode entry and current input before using the unlock helper.' }] };
       const lease = await this.#call('acquire_device', { device: this.device, ttl_seconds: 60 });
       const leaseId = resultData(lease)?.lease_id;
       if (lease.isError || !leaseId) return { success: false, contentItems: [{ type: 'inputText', text: 'The device lease could not be acquired.' }] };
@@ -604,7 +604,7 @@ export class PhoneTask extends EventEmitter {
     const where = this.snapshot.currentStep ? `step ${this.snapshot.currentStep} (${this.snapshot.title}, ${page})` : 'connection setup';
     const attempted = [...new Set(this.calls.filter(call => !observations.has(call.tool)).map(call => call.tool))].join(', ') || 'no device actions';
     let result = error.code === 'device_setup' && /\p{Script=Han}/u.test(this.snapshot.prompt)
-      ? '这台 Mac 的手机读取工具还没准备好，暂时无法操作手机。请先运行 ./bin/setup 安装工具，再重启通道。'
+      ? '这台 Mac 的手机读取工具还没准备好，暂时无法操作手机。请先运行 ./bin/setup 安装工具，再重启渠道。'
       : (/\p{Script=Han}/u.test(this.snapshot.prompt) ? `任务失败。执行到第 ${this.snapshot.currentStep} 步（${this.snapshot.title}，${page}）。${error.code === 'step_timeout' ? `已达到 ${this.stepTimeoutSeconds} 秒时限。` : error.message} 已尝试：${attempted}。结果尚未核实。` : `Failed at ${where}. ${error.message} Tried: ${attempted}. Result remains unverified.`);
     if (error.code === 'verification_timeout') {
       Object.assign(this.verificationAttempt, { status: 'unavailable', reason: error.message, endedAt: new Date().toISOString() });

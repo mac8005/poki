@@ -1,14 +1,55 @@
 import Foundation
 import UserNotifications
 
-/// A time-sensitive notification for each approval, so the person hears about it even when the Live
-/// Activity is off, dismissed or hidden (and, before iOS 26, as the way to answer it). Touch and hold
-/// it for Allow (Face ID or the passcode first) and Don't Allow. PokiCore sends no input while an
-/// approval waits, so only the person can press them.
+protocol NoticeCenter {
+    func removePendingNotificationRequests(withIdentifiers identifiers: [String])
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String])
+    func add(_ request: UNNotificationRequest, withCompletionHandler completionHandler: (@Sendable (Error?) -> Void)?)
+}
+
+extension UNUserNotificationCenter: NoticeCenter {}
+
+enum NoticeDelivery {
+    enum Removal { case pending, delivered, both }
+
+    private static let queue = DispatchQueue(label: "poki.notifications", qos: .userInitiated)
+    @TaskLocal static var center: @Sendable () -> any NoticeCenter = { UNUserNotificationCenter.current() }
+
+    static func post(_ request: UNNotificationRequest, replacing: Removal? = nil, validUntil: Date? = nil) {
+        enqueue { center in
+            if let validUntil, validUntil <= Date() { return }
+            if let replacing { remove(request.identifier, replacing, from: center) }
+            // add returns before the system has registered the request. Hold subsequent edits until then.
+            queue.suspend()
+            center.add(request) { _ in queue.resume() }
+        }
+    }
+
+    static func clear(_ id: String, _ removal: Removal) {
+        enqueue { center in remove(id, removal, from: center) }
+    }
+
+    private static func enqueue(_ work: @escaping @Sendable (any NoticeCenter) -> Void) {
+        let makeCenter = center
+        queue.async { work(makeCenter()) }
+    }
+
+    private static func remove(_ id: String, _ removal: Removal, from center: any NoticeCenter) {
+        if removal != .delivered { center.removePendingNotificationRequests(withIdentifiers: [id]) }
+        if removal != .pending { center.removeDeliveredNotifications(withIdentifiers: [id]) }
+    }
+}
+
+/// A time-sensitive notification that keeps an unanswered approval available after iOS collapses
+/// the island. Without a Live Activity, the notification is the immediate prompt.
 enum ApprovalNotice {
+    static let islandReminderDelay: TimeInterval = 8
     static let category = "approval"
+    /// The same buttons and Don't Ask Again, for a step the owner can stop being asked about.
+    static let optionalCategory = "approval.optional"
     static let allow = "approval.allow"
     static let deny = "approval.deny"
+    static let stopAsking = "approval.stop"
 
     /// Allow and Don't Allow on the notification itself (touch and hold it, or pull it down), so an
     /// approval can be answered without opening Poki. Allow asks for Face ID or the passcode first.
@@ -17,10 +58,14 @@ enum ApprovalNotice {
                                                options: [.authenticationRequired], icon: UNNotificationActionIcon(systemImageName: "checkmark"))
         let denyAction = UNNotificationAction(identifier: deny, title: AppLocalization.text(LocalizedStringResource("Don’t Allow")),
                                               options: [.destructive], icon: UNNotificationActionIcon(systemImageName: "xmark"))
+        let stopAction = UNNotificationAction(identifier: stopAsking, title: AppLocalization.text(LocalizedStringResource("Don’t ask again")),
+                                              options: [.authenticationRequired], icon: UNNotificationActionIcon(systemImageName: "bell.slash"))
         let approvals = UNNotificationCategory(identifier: category, actions: [allowAction, denyAction], intentIdentifiers: [],
                                                options: [.hiddenPreviewsShowTitle])
+        let optional = UNNotificationCategory(identifier: optionalCategory, actions: [allowAction, denyAction, stopAction], intentIdentifiers: [],
+                                              options: [.hiddenPreviewsShowTitle])
         let center = UNUserNotificationCenter.current()
-        center.setNotificationCategories([approvals])
+        center.setNotificationCategories([approvals, optional])
         center.delegate = ApprovalNoticeDelegate.shared
     }
 
@@ -31,23 +76,22 @@ enum ApprovalNotice {
         }
     }
 
-    static func post(_ approval: PendingApproval, caller: String? = nil) {
+    static func post(_ approval: PendingApproval, after delay: TimeInterval = 0) {
         let content = UNMutableNotificationContent()
         // The one question, as on the card: from the rules' kind, never the agent's words.
         content.title = approval.question
-        content.categoryIdentifier = category
+        content.categoryIdentifier = approval.offersStopAsking ? optionalCategory : category
         content.userInfo = ["approval": approval.id]
         content.sound = .default
         content.interruptionLevel = .timeSensitive
         content.threadIdentifier = "approvals"
-        let request = UNNotificationRequest(identifier: "approval-\(approval.id)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
+        let trigger = delay > 0 ? UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false) : nil
+        let request = UNNotificationRequest(identifier: "approval-\(approval.id)", content: content, trigger: trigger)
+        NoticeDelivery.post(request, validUntil: approval.expires.addingTimeInterval(-delay))
     }
 
     static func clear(_ id: String) {
-        let center = UNUserNotificationCenter.current()
-        center.removeDeliveredNotifications(withIdentifiers: ["approval-\(id)"])
-        center.removePendingNotificationRequests(withIdentifiers: ["approval-\(id)"])
+        NoticeDelivery.clear("approval-\(id)", .both)
     }
 }
 
@@ -57,12 +101,19 @@ final class ApprovalNoticeDelegate: NSObject, UNUserNotificationCenterDelegate, 
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
+        let id = response.notification.request.content.userInfo["approval"] as? String
+        let action = response.actionIdentifier
         DispatchQueue.main.async {
-            defer { completionHandler() }
-            guard let id = response.notification.request.content.userInfo["approval"] as? String else { return }
-            let action = response.actionIdentifier
-            guard action == ApprovalNotice.allow || action == ApprovalNotice.deny else { return }
-            ApprovalIntentBridge.submit(ApprovalDecision(approvalID: id, approved: action == ApprovalNotice.allow))
+            guard let id, [ApprovalNotice.allow, ApprovalNotice.deny, ApprovalNotice.stopAsking].contains(action) else {
+                completionHandler()
+                return
+            }
+            Task { @MainActor in
+                await ApprovalIntentBridge.submit(ApprovalDecision(approvalID: id, approved: action != ApprovalNotice.deny,
+                                                                   stopAsking: action == ApprovalNotice.stopAsking,
+                                                                   waitForIslandCollapse: false))
+                completionHandler()
+            }
         }
     }
 
@@ -82,11 +133,11 @@ enum ConnectionNotice {
         content.sound = .default
         content.interruptionLevel = .timeSensitive
         content.threadIdentifier = "connections"
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "connection-\(ask.id)", content: content, trigger: nil))
+        NoticeDelivery.post(UNNotificationRequest(identifier: "connection-\(ask.id)", content: content, trigger: nil))
     }
 
     @MainActor static func clear(_ ask: AppModel.ConnectionAsk) {
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["connection-\(ask.id)"])
+        NoticeDelivery.clear("connection-\(ask.id)", .delivered)
     }
 }
 
@@ -100,11 +151,10 @@ enum PairingNotice {
         content.body = AppLocalization.text(LocalizedStringResource("Type it on the Pair with Poki screen in Settings."))
         content.sound = .default
         content.interruptionLevel = .timeSensitive
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        NoticeDelivery.post(UNNotificationRequest(identifier: id, content: content, trigger: nil), replacing: .delivered)
     }
     @MainActor static func clear() {
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+        NoticeDelivery.clear(id, .both)
     }
 }
 
@@ -119,10 +169,31 @@ enum AttentionNotice {
         content.body = body
         content.sound = .default
         content.interruptionLevel = .timeSensitive
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        NoticeDelivery.post(UNNotificationRequest(identifier: id, content: content, trigger: nil), replacing: .delivered)
     }
     @MainActor static func clear() {
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+        NoticeDelivery.clear(id, .delivered)
+    }
+}
+
+/// The one reminder for the chat's question: ten minutes after it was asked, if it still waits. The
+/// Live Activity says the question at once; this banner comes once and never again. Scheduled with the
+/// system, so it comes while Poki is in the background too.
+enum QuestionNotice {
+    static let id = "poki-question"
+    static let after: TimeInterval = 600
+
+    @MainActor static func schedule(text: String) {
+        let content = UNMutableNotificationContent()
+        content.title = StatusWord.needsAnswer.text
+        content.body = String(text.prefix(160))
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: after, repeats: false)
+        NoticeDelivery.post(UNNotificationRequest(identifier: id, content: content, trigger: trigger), replacing: .pending)
+    }
+
+    @MainActor static func cancel() {
+        NoticeDelivery.clear(id, .both)
     }
 }

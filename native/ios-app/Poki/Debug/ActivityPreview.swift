@@ -48,7 +48,10 @@ struct ActivityPreview: View {
                             .foregroundStyle(Color(.label))
                         }
                     } footer: {
-                        Text("Starts that Live Activity on this iPhone. Lock the phone or go to the Home Screen to see it. The next one replaces it.")
+                        Group {
+                            Text("Starts that Live Activity on this iPhone. Lock the phone or go to the Home Screen to see it. The next one replaces it.")
+                        }
+                        .settingsFooter()
                     }
                     Section {
                         Button(role: .destructive) {
@@ -99,6 +102,7 @@ struct ActivityPreview: View {
         case "approval": AppLocalization.text(LocalizedStringResource("Approval"))
         case "deciding": AppLocalization.text(LocalizedStringResource("Approved"))
         case "yourturn": AppLocalization.text(LocalizedStringResource("Your Turn"))
+        case "question": StatusWord.needsAnswer.text
         case "passcode": AppLocalization.text(LocalizedStringResource("Passcode"))
         case "done": AppLocalization.text(LocalizedStringResource("Done"))
         case "plan": AppLocalization.text(LocalizedStringResource("Chat Plan"))
@@ -112,8 +116,13 @@ struct ActivityPreview: View {
         case "code": AppLocalization.text(LocalizedStringResource("Pairing Code"))
         case "setup": AppLocalization.text(LocalizedStringResource("Setup"))
         case "voice": AppLocalization.text(LocalizedStringResource("Voice"))
+        case "voicethinking": "\(AppLocalization.text(LocalizedStringResource("Voice"))) › \(StatusWord.thinking.text)"
+        case "voicespeaking": "\(AppLocalization.text(LocalizedStringResource("Voice"))) › \(StatusWord.speaking.text)"
         case "voiceworking": "\(AppLocalization.text(LocalizedStringResource("Voice"))) › \(AppLocalization.text(LocalizedStringResource("Working")))"
         case "voiceapproval": "\(AppLocalization.text(LocalizedStringResource("Voice"))) › \(AppLocalization.text(LocalizedStringResource("Approval")))"
+        case "voicedeciding": "\(AppLocalization.text(LocalizedStringResource("Voice"))) › \(AppLocalization.text(LocalizedStringResource("Approved")))"
+        case "voicehandoff": "\(AppLocalization.text(LocalizedStringResource("Voice"))) › \(AppLocalization.text(LocalizedStringResource("Your Turn")))"
+        case "voicedone": "\(AppLocalization.text(LocalizedStringResource("Voice"))) › \(AppLocalization.text(LocalizedStringResource("Done")))"
         default: name.capitalized
         }
     }
@@ -158,6 +167,12 @@ struct ActivityPreview: View {
         var passcode = PokiState(phase: .handoff, headline: "Your turn", thumbnailVersion: 0)
         passcode.handoff = .init(id: "h2", kind: AutomationPath.current == .inProcess ? .automationPasscode : .runnerPasscode, text: nil, app: nil, since: now.addingTimeInterval(-6))
 
+        // A question from the chat's model: only the question and how long it has waited, never its options.
+        var question = PokiState(phase: .question, headline: "Thinking", thumbnailVersion: 0)
+        question.since = now.addingTimeInterval(-130)
+        question.stepCount = 2
+        question.question = .init(id: "q1", text: AppLocalization.text(LocalizedStringResource("Damai isn’t installed. Search on the web, or install it first?")), since: now.addingTimeInterval(-42))
+
         var done = PokiState(phase: .done, headline: "Finished", thumbnailVersion: 1)
         done.app = "Messages"
         done.since = now.addingTimeInterval(-84); done.endedAt = now
@@ -196,22 +211,59 @@ struct ActivityPreview: View {
         var setup = PokiState(phase: .setup, headline: "Setting up Poki", thumbnailVersion: 0)
         setup.guide = .init(number: 2, count: 6, title: SetupStep.developerMode.activityTitle)
 
+        // Each state as it is in the first seconds after the app enters it, while its event word is on:
+        // the island pops open then, so these are the states the owner sees expanded.
+        var doneJust = PokiState(phase: .done, headline: "Finished", thumbnailVersion: 0)
+        doneJust.since = now.addingTimeInterval(-34); doneJust.endedAt = now
+        doneJust.stepCount = 5
+        doneJust.event = .init(kind: .finished, text: "Run finished")
+        var doneLong = doneJust
+        doneLong.app = "Messages"
+        let chinese = AppLocalization.locale.identifier.hasPrefix("zh")
+        doneLong.plan = .init(steps: steps, current: 2, title: chinese ? "给妈妈发消息，说今晚加班会晚点回家吃饭" : "Text Mom that I’m working late and will be home after dinner")
+        // A chat task finished: finish_task's summary, or the task as asked when there is none.
+        var doneResult = doneJust
+        doneResult.result = chinese ? "已在微信给妈妈发送“今晚加班，晚点回家”" : "Sent Mom “Working late, home after dinner” in WeChat"
+        var doneTask = doneJust
+        doneTask.task = chinese ? "看看明天上海会不会下雨" : "Check if it rains in Shanghai tomorrow"
+        var yourTurnJust = yourTurn
+        yourTurnJust.event = .init(kind: .handoff, text: "Your turn")
+        var problemJust = problem
+        problemJust.event = .init(kind: .problem, text: "Runner Stopped")
+        var codeJust = pairCode
+        codeJust.event = .init(kind: .code, text: "Code ready")
+        var pairedJust = PokiState(phase: .idle, headline: "Paired", thumbnailVersion: 0)
+        pairedJust.event = .init(kind: .paired, text: "Pairing complete")
+
         // The runner on its way up: one main line, the stage under it.
         let waking = PokiState(phase: .idle, headline: "Checking pairing", thumbnailVersion: 0)
 
         var voice = PokiState(phase: .idle, headline: "Listening", thumbnailVersion: 0)
         voice.voice = .listening
+        var voiceThinking = PokiState(phase: .idle, headline: "Thinking", thumbnailVersion: 0)
+        voiceThinking.voice = .thinking
+        var voiceSpeaking = PokiState(phase: .idle, headline: "Speaking", thumbnailVersion: 0)
+        voiceSpeaking.voice = .speaking
         // A step of the talk has Poki in another app: Stop for the step, End for the talk.
         var voiceWorking = working
         voiceWorking.voice = .thinking
         // An approval during a talk keeps the card and the island to itself.
         var voiceApproval = approval
         voiceApproval.voice = .listening
+        var voiceDeciding = deciding
+        voiceDeciding.voice = .listening
+        var voiceHandoff = yourTurn
+        voiceHandoff.voice = .listening
+        var voiceDone = doneResult
+        voiceDone.voice = .listening
 
-        let all = [("start", start), ("working", working), ("step", step), ("approval", approval), ("deciding", deciding), ("yourturn", yourTurn), ("passcode", passcode), ("done", done),
+        let all = [("start", start), ("working", working), ("step", step), ("approval", approval), ("deciding", deciding), ("yourturn", yourTurn), ("question", question), ("passcode", passcode), ("done", done),
                    ("plan", plan), ("plannext", planNext), ("plandone", planDone),
                    ("ready", ready), ("waking", waking), ("idle", idle), ("problem", problem), ("pairing", pairWait), ("code", pairCode), ("setup", setup), ("voice", voice),
-                   ("voiceworking", voiceWorking), ("voiceapproval", voiceApproval)]
+                   ("voicethinking", voiceThinking), ("voicespeaking", voiceSpeaking),
+                   ("voiceworking", voiceWorking), ("voiceapproval", voiceApproval), ("voicedeciding", voiceDeciding), ("voicehandoff", voiceHandoff), ("voicedone", voiceDone),
+                   ("donejust", doneJust), ("donelong", doneLong), ("doneresult", doneResult), ("donetask", doneTask), ("yourturnjust", yourTurnJust), ("problemjust", problemJust),
+                   ("codejust", codeJust), ("pairedjust", pairedJust)]
         // `-pokiActivityCaller "Claude Code"`: every sample as an outside agent's, to see where its badge goes.
         guard let caller = UserDefaults.standard.string(forKey: "pokiActivityCaller") else { return all }
         return all.map { name, state in var state = state; state.caller = caller; return (name, state) }

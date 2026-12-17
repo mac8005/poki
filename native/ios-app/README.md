@@ -67,6 +67,12 @@ Use Xcode 27.1 or later to build and test on iPhone Duo. The iOS 27.1 SDK lets t
 edges of the unfolded display. In Split View, Poki sizes its chat and conversations drawer to the
 space assigned by the system. The iOS deployment target remains unchanged.
 
+A build made with an earlier SDK is letterboxed on both of the Duo's displays. Poki's own screen is
+then the letterbox while the picture it takes is the whole panel, so every screen read is refused
+(`duo_needs_ios_27_1_sdk_build`, before that `screenshot_does_not_match_active_display`, #419). The
+release IPA is therefore built on GitHub's `xcode-27` runner, and `.github/actions/build-ipa` stops
+when the iOS SDK is older than 27.1.
+
 `native/ios-app/scripts/app-tests.sh SIMULATOR_UDID` builds `PokiTests` and runs it inside Poki on a booted simulator (the in-process transport's clipboard and session answers).
 
 ### Notification permission before UI and Live Activity tests
@@ -101,10 +107,10 @@ Use this preparation whenever the simulator is new or its notification permissio
 This procedure was checked on iOS 27.0: with the alert present the Split View stop test failed
 while Poki was inactive, and the language test captured the permission alert; after denying
 notifications, the unchanged 20 chat tests and the language-preview test passed. The navigation
-font test is separate: English uses Geist scaled by `UIFontMetrics`, while Chinese uses the system
-font. Its expected sizes must follow the chosen font rather than assume both scaling curves match.
+font test is separate: every language uses Allo Rounded scaled by `UIFontMetrics`, with Chinese falling
+back from it. Its expected sizes must follow Allo rather than assume the system font's scaling curve.
 
-`-pokiScreen home|setup|connect|debug|activity|steps|status|connector|details|model|voice|session|hands|rules|health|memory|appearance|voiceSettings|conversations|updates|language` opens that screen at launch (the app opens on the chat; home is the chat with the conversations drawer open, details Settings, hands and setup its Connection page, rules and health the Approvals and Advanced pages, connect the Agents page, memory, appearance, voiceSettings (Dictation & Mute), conversations (Archived Conversations) updates (Signing & Updates) and language (Language) their pages, debug Diagnostics under Advanced, steps the Activity Log, session an outside agent's session); `-pokiChat empty|working|approval|handoff|approved|failed` shows the sample chat scenes (the greeting, a task under way, a step waiting for approval, a hand-over, a finished task, a failed one) and `-pokiVoice ready|listening|working` the voice faces; `-pokiSetupStep N` opens setup at step N, `-pokiSettingsEnd YES` opens Settings scrolled to its end, and `-pokiSample B|C` fills the status, history and Live Activity with sample steps and an approval, and `-pokiSample PIN` shows a sample pairing code, for screenshots only; on a simulator `-pokiLoopback cellular` forces the cellular-only loopback hint, `-pokiLoopback working` a loopback that answers, and `-pokiSigningDays 1` a signing that ends in a day.
+`-pokiScreen home|setup|connect|debug|activity|steps|status|connector|details|model|voice|session|hands|rules|autoUnlock|health|memory|appearance|voiceSettings|conversations|updates|language` opens that screen at launch (the app opens on the chat; home is the chat with the conversations drawer open, details Settings, hands and setup its Connection page, rules, autoUnlock and health the Approvals, Automatic Unlock and Advanced pages, connect the Agents page, memory, appearance, voiceSettings (Dictation & Mute), conversations (Archived Conversations) updates (Signing & Updates) and language (Language) their pages, debug Diagnostics under Advanced, steps the Activity Log, session an outside agent's session); `-pokiChat empty|working|approval|handoff|approved|failed` shows the sample chat scenes (the greeting, a task under way, a step waiting for approval, a hand-over, a finished task, a failed one) and `-pokiVoice ready|listening|working` the voice faces; `-pokiSetupStep N` opens setup at step N, `-pokiSettingsEnd YES` opens Settings scrolled to its end, and `-pokiSample B|C` fills the status, history and Live Activity with sample steps and an approval, and `-pokiSample PIN` shows a sample pairing code, for screenshots only; on a simulator `-pokiLoopback cellular` forces the cellular-only loopback hint, `-pokiLoopback working` a loopback that answers, and `-pokiSigningDays 1` a signing that ends in a day, and `-pokiAppleID name@example.com` signs in that Apple Account on Signing & Updates without contacting Apple (`-pokiAppleName`, `-pokiAppleTeams 0|1|2` and `-pokiAppleState code|reauth|expired|error` shape it).
 
 Poki ships English, Simplified Chinese and Traditional Chinese. Settings › Language lets the owner follow the effective iOS app language or choose a Poki UI language. See [iOS UI language](../../docs/ios-localization.md) for scope and verification. The app's screens use the String Catalog `Shared/Localizable.xcstrings`, the Live Activity its own table `Shared/LiveActivity.xcstrings` (see `Shared/ActivityWords.swift`), and the permission prompts `Poki/InfoPlist.xcstrings`. Poki's own status words stay in English inside the app (the code compares them and the agent reads them) and are looked up where they reach the screen; the launcher's fix sentences have entries too. Steps an agent reports, logs and diagnostics output stay as they come. Add `-AppleLanguages '(zh-Hans)'` to a launch to see Chinese without changing the simulator's language.
 
@@ -118,14 +124,18 @@ Poki ships English, Simplified Chinese and Traditional Chinese. Settings › Lan
   or acting. Poki shows Preparing during this wait, then continues the same step without a model
   retry. Session timing events record submission, the open request, readiness and successful reads.
 - Once opened, the session stays open while a task works, including pauses between its phone steps.
-  It closes the moment the task ends (the chat's turn ended, or an outside agent ended its MCP
-  session and no other agent is at work), as soon as Poki comes to the front for the owner, and
-  when a step hands the screen to the owner. Stop and Turn Off also close it, and Turn On opens a new
-  one in the same process. The idle timeout (default 60 s) remains for outside agents that go quiet
-  without ending their session. Nothing is tapped or typed while Poki itself is in front. A later
-  phone step opens a new session; there is no Hide Banner When Idle setting.
-  `AppModel.idleSessionPolicy` selects full close by default and retains a pause-automation fallback
-  for device compatibility.
+  Poki stands by when the task ends, when Poki comes to the front, or when a step hands the screen
+  to the owner. An outside agent's task ends when its MCP session ends and no other agent is at work.
+  The idle timeout, 60 s by default, also puts Poki on standby when an outside agent goes quiet.
+  `AppModel.idleSessionPolicy` selects the standby behavior by iOS version. On iOS 18 to 26, Poki
+  turns Automation Mode off and keeps the session for the next phone step. If the pause fails,
+  Poki closes the session instead. On iOS 27 and later, standby closes the session as before.
+  Stop, Turn Off, and an update close the session on every version, even if a pause is still in
+  progress. An update waits for that close before it continues. A later phone step opens a new
+  session after a close, or resumes a kept session and checks that it can still read. If a resume
+  fails, Poki closes the session and tries a new one, except when opening was refused or iOS's
+  passcode prompt timed out. Nothing is tapped or typed while Poki itself is in front.
+  There is no Hide Banner When Idle setting.
 - A new session is ready only once it has answered with an element tree. One that cannot read is
   closed, the step fails with the reason (`session_unreadable`), nothing is sent to it, and the next
   phone step opens a new session. An app that is slow to answer is not a session failure.
@@ -155,13 +165,13 @@ Poki ships English, Simplified Chinese and Traditional Chinese. Settings › Lan
 
 ## Voice
 
-Voice (the waveform button beside the gear on Home, a sheet) talks to OpenAI's Realtime API (`gpt-realtime-2.1`) over WebRTC: the microphone is the
-audio track, Poki's voice plays on the speaker, and events travel on the `oai-events` data channel.
-The phone never holds an OpenAI key. The voice bridge on the person's Mac (`bin/voice-bridge.mjs`)
-keeps the key and gives the phone a client secret that expires after 60 seconds:
+Voice (the waveform button beside the gear on Home) uses OpenAI's Live API (`gpt-live-1.1`) over WebRTC.
+The microphone and speaker use audio tracks. The `oai-events` data channel carries captions and delegated tool calls.
+Poki can connect with the OpenAI key in its Accounts settings. The Mac voice bridge
+(`bin/voice-bridge.mjs`) can also exchange the WebRTC offer on the phone's behalf and keep its OpenAI key on the Mac.
 
-1. Create an API key at platform.openai.com (API keys). Realtime audio is billed to that account per
-   token; each test turn reports the tokens it used.
+1. Create an API key at platform.openai.com (API keys). Live sessions are billed by duration.
+   Backend model usage is billed separately.
 2. Keep it in the keychain, and read it from there, so it never lands in your shell history:
 
    ```sh
@@ -182,17 +192,20 @@ sessions on your OpenAI key and move the phone through your Mac. Run it only on 
 and pass `--host <this Mac's LAN address>` to keep it off other interfaces (for example a VPN).
 
 Enter `http://<Mac>:47830/voice/<secret>` in Voice (the secret is in `voice-bridge.json` in the
-state directory). `get_ios_version` is answered on the phone;
-the bridge runs the tools that move the phone (`open_settings`, `read_screen`, `open_app`, `tap_text`,
-`go_home`) through the Mac's Poki MCP.
+state directory). By default, Poki runs phone tools on the phone. With `--mac-tools`, the bridge
+runs `open_settings`, `read_screen`, `open_app`, `tap_text`, and `go_home` through the Mac's Poki MCP.
+`get_ios_version` is answered on the phone in both modes.
+
+With the default HTTP bridge, Live voice reads visible text and numbered screen elements.
+Screenshot descriptions are available with a direct OpenAI connection or an HTTPS bridge URL
+with a trusted certificate. Screenshot requests to the bridge do not follow redirects.
 
 - Each function call runs once, keyed by its `call_id`, in the app and again in the bridge.
 - `tap_text` is held by Poki's approvals, like an agent's `do`: the bridge first says what it would tap
   and in which app, without tapping; the phone checks that with PokiCore's rules (payments, deleting,
   sending messages, calls) and, when they ask for it, waits up to two minutes for Allow (in the Dynamic Island, on the Live
   Activity or from the notification). Only then does the bridge tap that element, matched exactly, in that app.
-- A dropped connection sends nothing again. A call outlives the session that asked for it; the next
-  session is told how it ended instead of asking for it again.
+- A dropped connection never repeats a confirmed request or a phone step that already started. A call outlives the session that asked for it; the next session is told how it ended instead of asking for it again. When Poki Anytime captures opening speech and the connection fails or drops before the server confirms all of it, only unconfirmed or strictly unsent audio stays on this iPhone until you run Poki Anytime again to transcribe it on-device and submit it as text (End on the Live Activity cancels it). If a phone action or reply already started without a server audio position, Poki avoids resending the prefix and posts a note asking you to check whether the rest went through.
 - Stop talking (or speaking over Poki) cancels the reply, never the step running on the phone.
 - Once an answer has played and no step it asked for is running, the conversation waits 8 s for the
   person to go on in the same session. After 8 s of silence it ends and lets go of the microphone, so
@@ -342,7 +355,7 @@ Setup
 Turned on
 - [ ] Turn on or bring Poki to the foreground: no automation banner. Focus the field, start dictation, choose a shortcut, and complete a pure-chat or sandbox-browser task: still no banner.
 - [ ] Connect an agent and call `status`: no banner or automation passcode prompt. Its first phone step shows Preparing, opens the session, and reads the screen successfully; steps show on the Lock Screen and in the chat.
-- [ ] After a completed phone task and the idle timeout, the banner disappears. A second phone task in the same app launch reopens the session and reads successfully. If this fails on the release candidate, use the internal pause-automation fallback and repeat the device check.
+- [ ] After a phone task ends, and separately after an outside agent reaches the idle timeout, the banner disappears. On iOS 18 to 26, the next phone task in the same app launch resumes the kept session and reads successfully without another passcode prompt. On iOS 27 and later, the next task opens a new session and reads successfully. Check both behaviors on physical phones; simulator tests do not establish them. If a pause fails, the log reports a close instead, and the banner must still disappear.
 - [ ] No banner flicker during a run; a slow swipe or drag does not reopen the session.
 - [ ] Runner path only: no banner until an agent's first call starts the runner; opening Poki Runner while in use shows "Poki is using this iPhone"; Stop on the Live Activity or in Poki takes the banner away within seconds and the next call starts it again; after the idle time with no calls, the banner goes away by itself.
 - [ ] Ten minutes in the background: the location pill shows and agents still reach the phone.

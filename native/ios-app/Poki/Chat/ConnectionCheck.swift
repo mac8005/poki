@@ -3,14 +3,16 @@ import PiSwiftAI
 
 /// Test Connection on the key page: the smallest real request (a few tokens) through pi, the code and
 /// provider definitions the chat runs on, with the key, address and model on the page, saved or not.
-/// It writes nothing and logs nothing. The key goes only to its provider and never into the words: a
-/// server that repeats it has it replaced.
+/// It writes nothing. A failed test of a custom address logs what the address answered (its status and
+/// the start of its error, see `CustomEndpointClient`). The key goes only to its provider and never into
+/// the words or the log: a server that repeats it has it replaced.
 enum ConnectionCheck {
     /// How the test ended, in the owner's words.
     enum Result: Equatable {
         case works(model: String)
         case badKey(reason: String?)
         case unreachable(reason: String?)
+        case customTransport(CustomEndpointClient.TransportIssue)
         case noEndpoint
         case timedOut
         case noModel(String, reason: String?)
@@ -27,6 +29,7 @@ enum ConnectionCheck {
             case .works(let model): AppLocalization.text(LocalizedStringResource("Connection works. Model: \(model)"))
             case .badKey: AppLocalization.text(LocalizedStringResource("The key is not valid. Check that it was copied in full."))
             case .unreachable: AppLocalization.text(LocalizedStringResource("Poki can’t reach this address. Check the address and the network."))
+            case .customTransport(let issue): issue.words
             case .noEndpoint: AppLocalization.text(LocalizedStringResource("The address answers, but has no chat API there. Check that it ends in /v1."))
             case .timedOut: AppLocalization.text(LocalizedStringResource("No answer within 10 seconds. Check the address and the network, then try again."))
             case .noModel(let model, _): AppLocalization.text(LocalizedStringResource("The model \(model) doesn’t exist, or this key can’t use it."))
@@ -40,7 +43,7 @@ enum ConnectionCheck {
         var detail: String? {
             switch self {
             case .badKey(let reason), .unreachable(let reason), .noModel(_, let reason), .notAllowed(let reason), .failed(_, let reason): reason
-            case .works, .noEndpoint, .timedOut: nil
+            case .works, .noEndpoint, .timedOut, .customTransport: nil
             }
         }
     }
@@ -49,17 +52,29 @@ enum ConnectionCheck {
 
     /// One request with `key` (a custom endpoint may have none) to the provider's chat model, or for a
     /// custom endpoint to `customURL` and `modelID`. The first of the answer and the deadline wins.
+    /// A custom address goes in `customAPI` (chat completions unless named), with the page's thinking choice.
     @MainActor
-    static func run(_ provider: ModelProvider, key: String, customURL: String = "", modelID: String = "") async -> Result {
+    static func run(_ provider: ModelProvider, key: String, customURL: String = "", modelID: String = "",
+                    customAPI: CustomAPIStyle = .chatCompletions, customReasoning: Bool? = nil) async -> Result {
         let id = provider == .custom ? modelID.trimmingCharacters(in: .whitespaces) : ModelKeys.model(for: provider)
-        guard let model = provider.piModel(id, customURL: provider == .custom ? customURL : nil) else {
+        guard let model = provider.piModel(id, customURL: provider == .custom ? customURL : nil,
+                                           customAPI: customAPI.resolved(found: nil), customReasoning: customReasoning) else {
             return .failed(status: nil, reason: nil)
         }
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        let probe = Probe()
+        // A custom address goes through the client the chat uses for it, which repairs a doubled
+        // `data:` stream, so the test passes or fails as the chat would.
+        let endpoint = provider == .custom ? CustomEndpointClient() : nil
+        let probe = Probe(inner: endpoint ?? DefaultProviderHTTPClient())
         let cancel = CancellationToken()
         var options = SimpleStreamOptions()
         options.apiKey = key.isEmpty && provider == .custom ? "none" : key
+        if provider == .custom, model.reasoning { options.reasoning = .low }
+        // A connection check runs before a conversation exists. Match the chat loop's session
+        // cache-key policy so strict custom endpoints fail or pass here the same way as real chat.
+        let probeSessionID = UUID().uuidString
+        options.sessionId = PiLoop.sessionCacheKey(for: provider, model: model, sessionID: probeSessionID)
+        options.headers = openCodeSessionHeaders(model: model, sessionId: probeSessionID, headers: options.headers)
         options.maxTokens = 16
         options.maxRetries = 0
         options.timeoutMs = Int(deadline * 1000) + 5000
@@ -85,15 +100,49 @@ enum ConnectionCheck {
             }
         }
         let seen = probe.seen
+        let ending = result(of: outcome, seen: seen, key: key, model: id, custom: provider == .custom)
+        if !ending.passed, let answered = endpoint?.seen {
+            AppLog.shared.add("model", "Test Connection, " + answered.summary(key: key))
+        }
+        return ending
+    }
+
+    /// One custom address in its API. Automatic tries the Responses API first, and chat completions
+    /// when the address has no Responses API there; `api` says which one answered (or was tried last).
+    @MainActor
+    static func runCustom(url: String, key: String, modelID: String, api: CustomAPIStyle, reasoning: Bool?) async -> (result: Result, api: CustomAPIStyle) {
+        switch api {
+        case .responses, .chatCompletions:
+            return (await run(.custom, key: key, customURL: url, modelID: modelID, customAPI: api, customReasoning: reasoning), api)
+        case .automatic:
+            let responses = await run(.custom, key: key, customURL: url, modelID: modelID, customAPI: .responses, customReasoning: reasoning)
+            guard !Task.isCancelled, !responses.passed, lacksResponses(responses) else { return (responses, .responses) }
+            AppLog.shared.add("model", "Test Connection, no Responses API at \(CustomEndpointClient.shown(URL(string: url))), trying chat completions")
+            return (await run(.custom, key: key, customURL: url, modelID: modelID, customAPI: .chatCompletions, customReasoning: reasoning), .chatCompletions)
+        }
+    }
+
+    /// A Responses test that failed the way an address without the Responses API fails: no such path,
+    /// a refused method or body, or an answer pi could not read as a Responses stream. A wrong key, no
+    /// network, no quota or no answer at all would fail chat completions too.
+    static func lacksResponses(_ result: Result) -> Bool {
+        switch result {
+        case .noEndpoint, .noModel: true
+        case .failed(let status, _): status.map { [400, 404, 405, 415, 422, 501].contains($0) || (200..<300).contains($0) } ?? true
+        case .works, .badKey, .unreachable, .customTransport, .timedOut, .notAllowed: false
+        }
+    }
+
+    private static func result(of outcome: Outcome, seen: Probe.Seen, key: String, model id: String, custom: Bool) -> Result {
         switch outcome {
         case .late:
             return .timedOut
         case .reply(let reply) where reply.stopReason != .error && reply.stopReason != .aborted:
             return .works(model: seen.servedModel ?? reply.responseModel ?? reply.model)
         case .reply(let reply):
-            return classify(seen, message: reply.errorMessage ?? "", key: key, model: id, custom: provider == .custom)
+            return classify(seen, message: reply.errorMessage ?? "", key: key, model: id, custom: custom)
         case .thrown(let message):
-            return classify(seen, message: message, key: key, model: id, custom: provider == .custom)
+            return classify(seen, message: message, key: key, model: id, custom: custom)
         }
     }
 
@@ -102,6 +151,7 @@ enum ConnectionCheck {
     /// the server's JSON.
     static func classify(_ seen: Probe.Seen, message: String, key: String, model: String, custom: Bool) -> Result {
         if let failure = seen.failure {
+            if custom, let issue = CustomEndpointClient.TransportIssue(failure) { return .customTransport(issue) }
             switch failure {
             case .timedOut: return .timedOut
             case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet, .networkConnectionLost,
@@ -142,7 +192,7 @@ enum ConnectionCheck {
     }
 
     /// The status in pi's words for a failed request: "(401)" or "(HTTP 401)".
-    private static func statusIn(_ message: String) -> Int? {
+    static func statusIn(_ message: String) -> Int? {
         guard let match = message.firstMatch(of: #/\((?:HTTP )?([1-5]\d\d)\)/#) else { return nil }
         return Int(match.1)
     }
@@ -176,11 +226,15 @@ enum ConnectionCheck {
             }
         }
 
-        private let inner = DefaultProviderHTTPClient()
+        private let inner: any ProviderHTTPClient
         private let lock = NSLock()
         private var status: Int?
         private var failure: URLError.Code?
         private var head = Data()
+
+        init(inner: any ProviderHTTPClient = DefaultProviderHTTPClient()) {
+            self.inner = inner
+        }
 
         var seen: Seen {
             lock.withLock { Seen(status: status, failure: failure, body: String(decoding: head, as: UTF8.self)) }
@@ -195,7 +249,7 @@ enum ConnectionCheck {
             do {
                 response = try await inner.send(request, timeoutPolicy: timeoutPolicy)
             } catch {
-                lock.withLock { failure = (error as? URLError)?.code }
+                noteFailure(error)
                 throw error
             }
             lock.withLock { status = response.statusCode }
@@ -209,12 +263,17 @@ enum ConnectionCheck {
                         }
                         continuation.finish()
                     } catch {
+                        self.noteFailure(error)
                         continuation.finish(throwing: error)
                     }
                 }
                 continuation.onTermination = { _ in task.cancel() }
             }
             return ProviderHTTPResponse(statusCode: response.statusCode, headers: response.headers, body: tee)
+        }
+
+        private func noteFailure(_ error: Error) {
+            lock.withLock { failure = (error as? URLError)?.code }
         }
 
         private func keep(_ chunk: Data) {

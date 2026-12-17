@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Diagnostics, under Setup › Advanced: the proxy's loopback interface, the connection checks and
-/// the phone's addresses. The log has its own page, and switches being tried are in Testing Options.
+/// Diagnostics under Advanced. It shows cellular preparation, connection checks and addresses.
 struct DiagnosticsView: View {
     @Binding var path: [SettingsRoute]
     @State private var results: [ProbeResult] = []
@@ -11,6 +10,9 @@ struct DiagnosticsView: View {
 
     var body: some View {
         Form {
+            if model.automationPath == .inProcess {
+                cellularStartup
+            }
             Section {
                 if let loop = loopbackInterface(addresses) {
                     Text(verbatim: "\(loop.interface)  \(loop.address)").font(.body.monospaced().weight(.semibold))
@@ -20,16 +22,22 @@ struct DiagnosticsView: View {
                     Text("No interface has a 10.7.0.x address. Check that your proxy app is on and its loopback module is enabled.")
                 }
             } header: {
-                Text("Proxy Loopback Interface")
+                Group {
+                    Text("Proxy Loopback Interface")
+                }
+                .settingsHeader()
             } footer: {
-                Text(verbatim: "Network path: \(model.loopback.pathSummary). Wi-Fi \(model.loopback.wifiUp ? "up" : "down"), cellular \(model.loopback.cellularUp ? "up" : "down")\(model.loopback.cellularOnly ? " (cellular only)" : "")")
-                    .textSelection(.enabled)
+                Group {
+                    Text(verbatim: "Network path: \(model.loopback.pathSummary). Wi-Fi \(model.loopback.wifiUp ? "up" : "down"), cellular \(model.loopback.cellularUp ? "up" : "down")\(model.loopback.cellularOnly ? " (cellular only)" : "")")
+                        .textSelection(.enabled)
+                }
+                .settingsFooter()
             }
             .textSelection(.enabled)
-            Section("Checks") {
+            Section {
                 ForEach(results) { r in
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(Self.title(r)).font(.subheadline.weight(.semibold))
+                        Text(Self.title(r)).font(.allo(.subheadline, .semibold))
                         Text(verbatim: "\(r.target)  \(r.milliseconds) ms").font(.caption.monospaced()).foregroundStyle(Color(.secondaryLabel))
                         if !r.detail.isEmpty { Text(verbatim: r.detail).font(.caption.monospaced()) }
                         if !r.firstBytes.isEmpty { Text(verbatim: "first bytes: \(r.firstBytes)").font(.caption.monospaced()) }
@@ -37,17 +45,58 @@ struct DiagnosticsView: View {
                     .textSelection(.enabled)
                 }
                 Button(running ? "Running…" : "Run Checks") { Task { await run() } }.disabled(running)
+            } header: {
+                Group {
+     Text("Checks") 
+                }
+                .settingsHeader()
             }
-            Section("Addresses") {
+            Section {
                 ForEach(addresses.indices, id: \.self) { i in
                     Text(verbatim: "\(addresses[i].interface)  \(addresses[i].address)").font(.caption.monospaced())
                 }
+            } header: {
+                Group {
+     Text("Addresses") 
+                }
+                .settingsHeader()
             }
             .textSelection(.enabled)
         }
         .navigationTitle(AppLocalization.text("Diagnostics"))
         .navigationBarTitleDisplayMode(.inline)
         .task { await run() }
+    }
+
+    private var cellularStartup: some View {
+        let preparation = model.cellularPreparation
+        let imageStatus: LocalizedStringResource = preparation == .mounted ? "Mounted" : "Not Mounted"
+        let detail: LocalizedStringResource = switch preparation {
+        case .mounted: "Switch to cellular and run a new task to verify automation."
+        case .automationOff: "Turn on Automation in Connection to prepare for cellular."
+        case .needsLocalConnection: "Connect to Wi-Fi and check the local connection in Connection."
+        case .busy: "Wait for the current task to finish before preparing for cellular."
+        case .ready: "Prepare the developer disk image before switching to cellular."
+        case .preparing: "Poki is preparing the developer disk image."
+        case .retry: "The image is still not mounted. Check the local connection and try again."
+        }
+        return Section {
+            LabeledContent("Developer Disk Image") {
+                Text(AppLocalization.text(imageStatus))
+            }
+            Button("Prepare for Cellular", action: model.prepareForCellular)
+                .disabled(!preparation.canPrepare)
+        } header: {
+            Group {
+                Text("Cellular Startup")
+            }
+            .settingsHeader()
+        } footer: {
+            Group {
+                Text(AppLocalization.text(detail))
+            }
+            .settingsFooter()
+        }
     }
 
     /// "Reflected lockdown: Connected", the probe's own words with the address left to the line below.
@@ -106,10 +155,18 @@ struct TestingOptionsView: View {
             Section {
                 Toggle("ask_poki Tool", isOn: $model.askPokiTool)
             } header: {
-                Text("Agents")
+                Group {
+                    Text("Agents")
+                }
+                .settingsHeader()
             } footer: {
-                Text("Off by default. ask_poki lets outside agents hand a repetitive task to Poki's own agent. Changes take effect the next time Poki opens. The Auto-Classifier is in Settings › Approvals.")
+                Group {
+                    Text("Off by default. ask_poki lets outside agents hand a repetitive task to Poki's own agent. Changes take effect the next time Poki opens. The Auto-Classifier is in Settings › Approvals.")
+                }
+                .settingsFooter()
             }
+            // Apps by name and the read that comes when the screen settles: on unless turned off here.
+            SpeedTestingSection()
             // The in-process path's switch and probes (ESP-173, ESP-175).
             InProcessSection()
             Section {
@@ -130,13 +187,21 @@ struct TestingOptionsView: View {
                     .textSelection(.enabled)
                 }
             } header: {
-                Text("Background Hold")
+                Group {
+                    Text("Background Hold")
+                }
+                .settingsHeader()
             } footer: {
-                Text("Tap Start, leave the app for a while, then return. The log records suspension gaps and connection closures.")
+                Group {
+                    Text("Tap Start, leave the app for a while, then return. The log records suspension gaps and connection closures.")
+                }
+                .settingsFooter()
             }
             Section {
                 NavigationLink("Live Activity Preview") { ActivityPreview() }
             }
+            // Whether a connection opened with no cellular stays open on cellular (issue 484).
+            CellularTrickSection()
         }
         .navigationTitle(AppLocalization.text("Testing Options"))
         .navigationBarTitleDisplayMode(.inline)

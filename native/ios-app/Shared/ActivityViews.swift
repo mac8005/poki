@@ -45,7 +45,7 @@ enum ActivityMetrics {
     static let compactClip: CGFloat = 4.33
     /// The compact island's left block, and the side of the bear's whole picture in it.
     static let compactBlock: CGFloat = 51
-    static let compactBear: CGFloat = 27.2
+    static let compactBear: CGFloat = 27
     /// The compact island's right block during a run: one width from step to step, so the island
     /// keeps its size while the words change.
     static let compactWords: CGFloat = 52
@@ -56,8 +56,12 @@ enum ActivityMetrics {
     static let narrowCircle: CGFloat = 28
     /// The bear's whole picture in that circle and in the minimal circle: one side for every pose, so
     /// the bear does not grow or shrink when the state changes.
-    static let circleBear: CGFloat = 22.6
+    static let circleBear: CGFloat = 22
     static let button: CGFloat = 38
+    /// The Don’t Ask Again row under the two answers, and the space between. iOS cuts a Live Activity
+    /// off at about 160 points, so the row sits in the card's own height.
+    static let stopAskingText: CGFloat = 22
+    static let stopAskingGap: CGFloat = 6
     static let stopCircle: CGFloat = 46
     static let stopCapsule: CGFloat = 34
     static let smallThumbnail = CGSize(width: 34, height: 72)
@@ -73,13 +77,19 @@ enum ActivityMetrics {
     static func sizes(_ face: ActivityFace) -> Sizes {
         switch face.size {
         case .low:
-            Sizes(island: 106, islandBear: 96, islandLeft: 104, lock: 112, lockBear: 104, lockLeft: 122, lockBearInset: 4)
+            // A line over the title (Done over what a run came to, an event's word) takes a run's
+            // height on the island: in 106 the system's clip cut the third line (ESP-954).
+            Sizes(island: face.hasKicker ? 124 : 106, islandBear: face.hasKicker ? 96 : 86, islandLeft: 104,
+                  lock: 112, lockBear: 104, lockLeft: 122, lockBearInset: 4)
         case .working:
             // Before the run is in an app it has no line yet (the runner waking): the lower island.
-            Sizes(island: (face.bottom.hasLine ? 118 : 106) + 18, islandBear: 96, islandLeft: 104,
+            Sizes(island: face.bottom.hasLine ? 136 : face.endsTalk ? (face.hasKicker ? 154 : 142) : 124,
+                  islandBear: 96, islandLeft: 104,
                   lock: face.bottom.hasLine ? 134 : 124, lockBear: 116, lockLeft: 122, lockBearInset: 4)
         case .asking:
-            Sizes(island: 150, islandBear: 128, islandLeft: 130, lock: 154, lockBear: 134, lockLeft: 138, lockBearInset: 0)
+            // A two-line question as the title, or a Don’t Ask Again row, takes the island's full 160 points.
+            Sizes(island: face.contentLines > 1 || face.offersStopAsking ? 160 : 150, islandBear: 128, islandLeft: 130,
+                  lock: face.offersStopAsking ? 160 : 154, lockBear: 134, lockLeft: 138, lockBearInset: 0)
         case .tall:
             Sizes(island: 160, islandBear: 134, islandLeft: 134, lock: 160, lockBear: 136, lockLeft: 138, lockBearInset: 0)
         }
@@ -101,11 +111,15 @@ extension ActivityFace.Bottom {
     /// A run in an app, or with a plan, draws the line that says work goes on.
     var hasLine: Bool { if case .progress(let line, _) = self { line } else { false } }
     var isProgress: Bool { if case .progress = self { true } else { false } }
-    var isHandoff: Bool { if case .handoff = self { true } else { false } }
-    var isApproval: Bool { switch self { case .approval, .deciding: true; default: false } }
+    /// One button across the card (Continue, Answer in Poki): the time goes beside it.
+    var isHandoff: Bool { switch self { case .handoff, .answer: true; default: false } }
+    var isApproval: Bool { if case .approval = self { true } else { false } }
 }
 
 extension ActivityFace {
+    /// A small line over the title: the app, a step of the setup, Done, or an event's word.
+    var hasKicker: Bool { kicker != nil || event != nil }
+
     /// Where the outside agent's badge goes (ESP-344 定稿规格, section 14): after the app's name while
     /// Poki works; after the reason while it waits for an answer on the island (on the card the reason
     /// may take two lines, so there it stays left of the countdown); beside the small value otherwise.
@@ -157,7 +171,7 @@ struct LockScreenCard: View {
     private func words(_ palette: ActivityPalette) -> some View {
         let top: CGFloat = switch face.size { case .low: 30; case .working, .asking: 22; case .tall: 20 }
         let bottom: CGFloat = switch face.size { case .low: 0; case .working: 12; case .asking, .tall: 16 }
-        let hasKicker = face.kicker != nil || face.event != nil
+        let hasKicker = face.hasKicker
         // The screenshot stands in the top right corner, over the words' column and outside its
         // flow: the words keep clear of it, and it never pushes the control off the card.
         let shot = Thumbnail.picture
@@ -223,6 +237,24 @@ struct LockScreenCard: View {
 
 // MARK: Dynamic Island, expanded
 
+/// Lays NoTapIntent under a region of the expanded island while `on` (`ActivityFace.shieldsTaps`): iOS
+/// opens the activity's app on any tap no control takes, and this button takes it and does nothing.
+/// Allow, Don't Allow, Stop and Continue sit above it and still work.
+struct TapShield: ViewModifier {
+    var on: Bool
+    func body(content: Content) -> some View {
+        if on {
+            content.background {
+                Button(intent: NoTapIntent()) { Color.clear.contentShape(.rect) }
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
+            }
+        } else {
+            content
+        }
+    }
+}
+
 /// Beside the camera, left: nothing. The bear stands in the bottom-left corner and says the state.
 struct IslandLeading: View {
     var face: ActivityFace
@@ -287,7 +319,7 @@ struct IslandBottom: View {
     }
 
     @ViewBuilder private func words(_ palette: ActivityPalette) -> some View {
-        let hasKicker = face.kicker != nil || face.event != nil
+        let hasKicker = face.hasKicker
         if case .progress(let line, let stop) = face.bottom {
             HStack(alignment: .top, spacing: 14) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -310,12 +342,14 @@ struct IslandBottom: View {
         } else {
             let top: CGFloat = face.size == .tall ? 3 : 5
             // A capsule 14 up and 24 in clears the corner of the system's clip.
-            let bottom: CGFloat = switch face.size { case .low, .working: 0; case .asking, .tall: 14 }
+            let bottom: CGFloat = switch face.size { case .low: 0; case .working: face.endsTalk ? 14 : 0; case .asking, .tall: 14 }
             VStack(alignment: .leading, spacing: 0) {
                 if hasKicker { Kicker(face: face, palette: palette).frame(height: 16).padding(.top, 1) }
                 Title(face: face, palette: palette).padding(.top, hasKicker ? 2 : top)
                 HStack(spacing: 6) {
-                    Subtitle(face: face, palette: palette)
+                    // Over a button the island has room for one line under an event's word: two put the
+                    // button under the system's clip (ESP-954). The word goes after a few seconds.
+                    Subtitle(face: face, palette: palette, most: hasKicker && (face.size == .tall || face.endsTalk) ? 1 : nil)
                     if face.badgePlace(.island) == .afterReason, let caller = face.caller { CallerBadge(name: caller, size: 18).frame(height: 16) }
                 }
                 .padding(.top, face.size == .tall ? 2 : 3)
@@ -344,7 +378,7 @@ struct CompactLeading: View {
                 NarrowBear(bear: face.bear)
             } else {
                 ZStack {
-                    Image(face.bear.image).resizable().interpolation(.high)
+                    Image(face.bear.compactImage).resizable().interpolation(.high)
                         .frame(width: side, height: side)
                         .overlay(alignment: .bottom) { Rim(colour: .black.opacity(0.45), height: 6) }
                         .offset(x: origin.x, y: origin.y)
@@ -400,6 +434,9 @@ struct CompactTrailing: View {
         case .symbol(let name, let tone):
             StateSymbol(name: name, tone: tone, palette: palette, size: name == "checkmark" ? 15.5 : name.hasPrefix("exclamationmark") ? 16 : 15)
                 .frame(width: side, height: side)
+        case .waiting:
+            StateSymbol(name: "questionmark", tone: .accent, palette: palette, size: 15)
+                .frame(width: side, height: side)
         default:
             EmptyView()
         }
@@ -434,6 +471,16 @@ struct CompactTrailing: View {
                         .frame(width: ActivityMetrics.compactWords, height: 13, alignment: .trailing)
                 }
                 .frame(width: ActivityMetrics.compactWords, alignment: .trailing)
+            case .waiting(let text, let since):
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text(text).font(theme.compact).foregroundStyle(palette.accent).frame(height: 15)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                    Text(timerInterval: since...since.addingTimeInterval(12 * 3600), countsDown: false)
+                        .font(theme.compactCount).foregroundStyle(palette.quiet)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: ActivityMetrics.compactWords, height: 13, alignment: .trailing)
+                }
+                .frame(width: ActivityMetrics.compactWords, alignment: .trailing)
             case .countdown(let until):
                 TimerText(range: Countdown.range(until), down: true, colour: palette.approval, width: 42)
             case .symbol(let name, let tone):
@@ -455,7 +502,7 @@ private struct NarrowBear: View {
         let origin = bear.circleOrigin
         let circle = ActivityMetrics.narrowCircle
         ZStack {
-            Image(bear.image).resizable().interpolation(.high)
+            Image(bear.smallImage).resizable().interpolation(.high)
                 .frame(width: side, height: side)
                 .offset(x: origin.x, y: origin.y)
                 .frame(width: circle, height: circle, alignment: .topLeading)
@@ -482,7 +529,7 @@ struct MinimalView: View {
                 NarrowBear(bear: face.bear)
             } else {
                 ZStack {
-                    Image(face.bear.image).resizable().interpolation(.high)
+                    Image(face.bear.smallImage).resizable().interpolation(.high)
                         .frame(width: side, height: side)
                         .offset(x: inset + origin.x, y: inset + origin.y)
                         .frame(width: circle, height: circle, alignment: .topLeading)
@@ -506,7 +553,7 @@ private struct RisingBear: View {
     var bear: ActivityBear
     var side: CGFloat
     var rim: CGFloat
-    /// How far above the bottom edge the shade ends: where the surface's clip cuts the bear.
+    /// How far above the bottom edge the bear stands: where the surface's clip cuts the card.
     var lift: CGFloat = 0
     var colour: Color
     var body: some View {
@@ -519,9 +566,10 @@ private struct RisingBear: View {
         // The shade covers the bear alone: over a gradient a whole strip would show as a rectangle
         // beside it. While one pose fades into the next, it follows the next one's outline.
         .overlay(alignment: .bottom) {
-            Rim(colour: colour, height: rim).padding(.bottom, lift)
+            Rim(colour: colour, height: rim)
                 .mask(alignment: .bottom) { Image(bear.image).resizable().interpolation(.high).frame(width: side, height: side) }
         }
+        .padding(.bottom, lift)
         .accessibilityHidden(true)
     }
 }
@@ -578,13 +626,17 @@ private struct Title: View {
         } else {
             // 19 points semibold for a step and a finished run, 20 bold for a question or a thing to do,
             // 24 bold for Poki's state on a short Lock Screen card.
+            // A title of two lines (a question) grows with its words instead of keeping one line's height.
             let stepLike = face.size == .working || face.size == .low
+            let lines = large ? 1 : max(face.contentLines, 1)
             Text(face.content)
-                .font(large ? theme.status : stepLike ? theme.step : theme.title).tracking(theme.titleTracking)
+                .font(large ? theme.status : lines > 1 ? theme.question : stepLike ? theme.step : theme.title).tracking(theme.titleTracking)
                 .foregroundStyle(palette.text.opacity(face.stale ? 0.72 : 1))
-                .lineLimit(1).minimumScaleFactor(large ? 0.65 : 0.8)
+                .lineLimit(lines).minimumScaleFactor(large ? 0.65 : 0.8)
+                .lineSpacing(lines > 1 ? 1 : 0)
+                .fixedSize(horizontal: false, vertical: lines > 1)
                 .contentTransition(.interpolate)
-                .frame(height: large ? 30 : stepLike ? 24 : 25, alignment: .leading)
+                .frame(height: lines > 1 ? nil : large ? 30 : stepLike ? 24 : 25, alignment: .leading)
         }
     }
 }
@@ -594,10 +646,12 @@ private struct Subtitle: View {
     var palette: ActivityPalette
     /// More lines than the state asks for, where the column is narrow.
     var lines: Int?
+    /// Fewer, where the surface is short.
+    var most: Int?
     private let theme = ActivityTheme.current
     var body: some View {
         if let subtitle = face.subtitle {
-            let lines = max(lines ?? 1, face.subtitleLines)
+            let lines = min(max(lines ?? 1, face.subtitleLines), most ?? .max)
             Text(subtitle)
                 .font(theme.subtitle)
                 .foregroundStyle(palette.reason)
@@ -681,22 +735,14 @@ private struct Control: View {
                 .transition(.opacity)
             }
         case .approval(let id):
-            ApprovalButtons(approvalID: id, surface: surface)
+            ApprovalButtons(approvalID: id, surface: surface, stopAsking: face.offersStopAsking)
                 .transition(.activityRow)
-        case .deciding(let text):
-            Text(text)
-                .font(theme.button)
-                .foregroundStyle(palette.text)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: ActivityMetrics.button, maxHeight: ActivityMetrics.button)
-                .background(palette.buttonFill, in: .capsule)
-                .contentTransition(.interpolate)
         case .handoff(let id):
             HandoffDoneButton(handoffID: id, surface: surface)
                 .transition(.activityRow)
-        case .openPoki:
+        case .openPoki, .answer:
             Link(destination: face.link) {
-                Text(String(activity: "Open Poki"))
+                Text(face.bottom == .answer ? String(activity: "Answer in Poki") : String(activity: "Open Poki"))
                     .font(theme.button)
                     .foregroundStyle(palette.text)
                     .frame(maxWidth: .infinity, minHeight: ActivityMetrics.button, maxHeight: ActivityMetrics.button)
@@ -818,12 +864,35 @@ private struct SegmentLine: View {
 struct ApprovalButtons: View {
     var approvalID: String
     var surface: ActivitySurface
+    /// Don’t Ask Again under the two answers, for a step that turning asking off reaches.
+    var stopAsking = false
     private let theme = ActivityTheme.current
 
     var body: some View {
+        VStack(spacing: ActivityMetrics.stopAskingGap) {
+            answers
+            if stopAsking { stopAskingButton }
+        }
+    }
+
+    /// Like Allow it asks for Face ID first (see StopAskingIntent), and it allows this step too.
+    private var stopAskingButton: some View {
+        let palette = theme.palette(surface)
+        return Button(intent: StopAskingIntent(approvalID: approvalID)) {
+            Text(String(activity: "Don’t ask again"))
+                .font(theme.button)
+                .foregroundStyle(palette.text.opacity(0.8))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, minHeight: ActivityMetrics.stopAskingText, maxHeight: ActivityMetrics.stopAskingText)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var answers: some View {
         let palette = theme.palette(surface)
         let height = ActivityMetrics.button
-        HStack(spacing: 8) {
+        return HStack(spacing: 8) {
             Button(intent: DenyActionIntent(approvalID: approvalID)) {
                 Text(String(activity: "Don’t Allow"))
                     .font(theme.button)
