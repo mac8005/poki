@@ -1,15 +1,15 @@
 # Status
-Updated: 2026-12-17
+Updated: 2026-12-18
 
 ## In flight
-- Poki 0.5.5 (3046.1) external edition is ready for private installation. The physical Duo update and data retention remain unverified.
+- Testing the private Duo build 0.5.5 (3047.1) with the latest Terra and screen handling changes.
 
 ## Decisions
 - Keep main aligned with upstream. Use dev/duo-screen-repair for local builds.
 - Keep the clipboard tool, sequential sharing, failed plan indicators and display diagnostics alongside upstream's idle return and display fixes.
 
 ## Next
-1. After installation, verify build 3046.1, retained conversations and settings, screenshots and Split View on the Duo.
+1. Verify signing, download and typed chat behavior for 3047.1.
 
 ## Gotchas
 - A tag-only clone needs an explicit fetch refspec for origin/main.
@@ -18,5 +18,6 @@ Updated: 2026-12-17
 - Five of six selected simulator tests passed. The Split View pair replacement test missed the expected first Notes activation on both runs.
 
 ## Log
+- 2026-12-18: Merged ad04b166. App sources match stable build 3047 before local Duo changes. Only the version file moved to 0.5.6 in the iOS app after the stable tag.
 - 2026-12-17: Signed 0.5.5 (3046.1) from ec62ee3b. Verified both bundle identities, shared group, device provisioning, signatures and the complete private download from a second host.
 - 2026-12-17: Merged upstream 5d37f720 and resolved conflicts for the Duo build.

@@ -2,6 +2,11 @@
 
 What changed in each round, and what still needs the phone. Newest first.
 
+## Duo update (0.5.5, local build 3047.1, 2026-12-18)
+
+- Typed chat with GPT-6.1 Terra now requests no reasoning effort by default. Quick Requests can handle exact app launches and iOS version questions locally when enabled in Advanced → Testing Options.
+- Includes upstream's Fast Voice mode, screenshot orientation fixes and checks for a stable screen before follow-up taps. Try a multi-step typed task on both displays.
+
 ## Duo update (0.5.5, local build 3046.1, 2026-12-17)
 
 - Includes the upstream fixes for Duo screen capture and keeping the text selection in place while editing drafts.
